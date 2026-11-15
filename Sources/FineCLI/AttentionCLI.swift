@@ -12,7 +12,7 @@ func handleAttentionCLI(_ arguments: [String]) throws -> Bool {
         fine notifications [list|show|hide|status|dismiss <id>|open <id>|snapshot <path>]
 
         --id identifies a task within the sender's session; reuse it to update/resolve.
-        --host uses the existing tmux-bridge route (default: this machine).
+        --host sends it to another machine through peer (default: this machine).
         Plain shells can notify too; without a session address the card has no jump action.
         """)
         return true
@@ -24,9 +24,27 @@ func handleAttentionCLI(_ arguments: [String]) throws -> Bool {
             host = argv[index + 1]
             argv.removeSubrange(index...index + 1)
         }
+        // peer carries it to the notch on this or another machine (a seol install has no tmux-bridge);
+        // tmux-bridge stays the route only where peer is missing.
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let peer = [home + "/.smux/bin/peer", home + "/.local/bin/peer", "/opt/homebrew/bin/peer", "/usr/local/bin/peer"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+        // The message is the one word that is not an option or an option's value.
+        var options: [String] = [], words: [String] = [], index = 0
+        while index < argv.count {
+            if ["--id", "--state", "--title"].contains(argv[index]), index + 1 < argv.count {
+                options += [argv[index], argv[index + 1]]; index += 2
+            } else { words.append(argv[index]); index += 1 }
+        }
+        guard words.count == 1 else { throw CLIError(message: "fine notify <message> [--id task] [--state S] [--title T]") }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["tmux-bridge", "notify", host] + argv
+        if let peer {
+            process.executableURL = URL(fileURLWithPath: peer)
+            process.arguments = ["notify", host, words[0]] + options
+        } else {
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["tmux-bridge", "notify", host] + argv
+        }
         process.standardInput = FileHandle.standardInput
         process.standardOutput = FileHandle.standardOutput
         process.standardError = FileHandle.standardError
