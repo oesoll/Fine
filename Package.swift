@@ -32,7 +32,7 @@ let package = Package(
         .executableTarget(name: "FineAgent", path: "Sources/FineAgent"),
         .testTarget(
             name: "FineTests",
-            dependencies: ["Fine"],
+            dependencies: ["Fine", "FineCLI"],
             path: "Tests/FineTests"
         ),
     ]

@@ -35,14 +35,14 @@ fine — Fine을 터미널에서 조작한다
   fine rename <tab> <name>                  탭 이름 바꾸기 (auto면 자동 제목으로)
   fine home                                 홈(새 대화 화면)으로
 
-  fine read <tab> [lines]                   탭 화면 읽기 (tmux capture-pane)
+  fine read <tab> [lines]                   탭 화면 읽기 (치기 전에 먼저 — 읽기 가드)
   fine send <tab> <text>                    탭에 글자 입력 (헤더·Enter 없음)
-  fine keys <tab> <key…>                    특수키 (Enter, Escape, C-c, Up …)
-  fine msg <tab|%pane> <text>               smux 헤더를 붙여 메시지 (읽기 → msg → keys Enter)
+  fine keys <tab> <key…>                    특수키 (Enter, Escape, Tab, C-c, Up …)
+  fine msg <tab> <text>                     [from 나] 꼬리표를 붙여 입력 (읽기 → msg → 읽기 → keys Enter)
   fine transcript <tab> [-n N]              대화 본문 (하네스 transcript에서 구조화)
   fine id                                   이 탭의 fine:<UUID> 주소 (FINE_TAB_ID)
-  fine resolve <target>                    고정 주소로 해석
-  fine trust|untrust <target>               승인된 대화 범위 등록/해제
+  fine resolve <target>                    고정 주소(fine:<UUID>)로 해석
+  fine trust|untrust <target>               다른 창의 탭에 치는 것을 승인/해제
 
   fine models [--harness H]                 하네스가 아는 모델·effort
   fine state                                window-states.json 덤프
@@ -60,10 +60,13 @@ fine — Fine을 터미널에서 조작한다
 <win>은 index / id 접두사 / front, <tab>은 index / 이름 / session-id / id 접두사
 --model default 는 "기본 (터미널과 동일)"
 
-메시징은 smux 프로토콜과 같다: read로 상대를 먼저 보고, msg로 보내고, read로 확인한 뒤 keys Enter.
-sm 세션을 보는 Fine 탭(tab list의 smSession)에는 msg가 peer say로 간다 — Enter가 필요 없다.
-대상: Fine 탭 이름/ID, %pane, tmux:라벨, arch:라벨, mac:fine:<UUID>.
-읽기 가드·trust·첫 연락·답장 주소는 tmux-bridge가 공통으로 처리한다.
+치기 전에 읽는다: send·keys·msg는 같은 발신자의 앞선 read 하나를 소비하고, 읽은 지 600초가 지났거나 탭의
+프로세스가 바뀌었으면 거부된다. 선택·승인 화면에 보지 않고 친 Enter가 사람의 결정을 대신하지 않게 하려는 것이다.
+같은 Fine 창 안은 자유롭고, 다른 창의 탭은 사용자 승인 뒤 fine trust <tab>. 메시지를 받은 탭은 승인 없이 답장한다.
+첫 메시지에만 답장 명령이 붙는다. 기록은 ~/.fine/bridge.
+sm 세션을 보는 Fine 탭(tab list의 smSession)에는 msg가 peer say로 간다 — 읽기도 Enter도 필요 없다.
+대상: Fine 탭 이름/index/ID, fine:<UUID 접두사>(유일해야 한다). %pane, tmux:라벨, host:대상(arch:라벨,
+mac:fine:<UUID>)은 tmux-bridge가 PATH에 있을 때만 그쪽으로 넘긴다. 다른 기계의 에이전트에게는 peer say NAME@HOST.
 """
 
 struct CLIError: Error { let message: String }
@@ -96,20 +99,27 @@ func send(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
     return obj
 }
 
-// MARK: - 공통 smux 프로토콜
+// MARK: - 탭 화면 메시징 (TabMessaging.swift)
 
-/// Fine 이름은 Fine 탭, %pane은 tmux, host:target은 원격. tmux 라벨은
-/// tmux:label로 명시해 같은 이름의 Fine 탭과 혼동하지 않는다.
-func bridgeTarget(_ target: String) -> String {
-    if target.hasPrefix("tmux:") { return String(target.dropFirst(5)) }
-    if target.hasPrefix("%") || target.contains(":") { return target }
-    return "fine:" + target
+/// PATH에 있는 실행 파일. tmux-bridge는 SEOL의 개인 도구라 공개 설치에는 없다.
+func executableOnPath(_ name: String) -> String? {
+    (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
+        .map { String($0) + "/" + name }
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
 }
 
+/// tmux 패널·다른 호스트 주소는 tmux-bridge의 일이다. 있으면 그대로 넘기고, 없으면 무엇이 필요한지 말한다.
 func bridge(_ command: String, _ target: String, _ arguments: [String]) throws -> Never {
+    guard let tmuxBridge = executableOnPath("tmux-bridge") else {
+        throw CLIError(message: """
+            \(target) is a tmux or remote address, and reaching those needs tmux-bridge on PATH (not part of the \
+            seol install). Fine tabs work without it: use the tab's name or fine:<id> (see fine tabs). For an agent on \
+            another machine, use peer say NAME@HOST.
+            """)
+    }
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    process.arguments = ["tmux-bridge", command, bridgeTarget(target)] + arguments
+    process.executableURL = URL(fileURLWithPath: tmuxBridge)
+    process.arguments = [command, target] + arguments
     process.standardInput = FileHandle.standardInput
     process.standardOutput = FileHandle.standardOutput
     process.standardError = FileHandle.standardError
@@ -118,23 +128,55 @@ func bridge(_ command: String, _ target: String, _ arguments: [String]) throws -
     exit(process.terminationStatus)
 }
 
-/// Fine 탭 주소인가(%pane·tmux:라벨·host:대상이 아닌 것).
-func isFineTab(_ target: String) -> Bool {
-    !target.hasPrefix("%") && !target.hasPrefix("tmux:") && !target.contains(":")
-}
-
-/// 그 탭이 보는 sm 세션 이름(sm 모드 탭). 없으면 nil.
-func smSession(of target: String) -> String? {
-    guard let response = try? send("tab.info", ["tab": target]),
-          let tab = response["result"] as? [String: Any],
-          let name = tab["smSession"] as? String, !name.isEmpty else { return nil }
-    return name
-}
-
 func peerExecutable() -> String? {
     let home = FileManager.default.homeDirectoryForCurrentUser.path
-    return [home + "/.smux/bin/peer", "/opt/homebrew/bin/peer", "/usr/local/bin/peer"]
+    return [home + "/.smux/bin/peer", home + "/.local/bin/peer", "/opt/homebrew/bin/peer", "/usr/local/bin/peer"]
         .first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+func messenger() -> TabMessenger {
+    let sender = MessageSender(environment: ProcessInfo.processInfo.environment)
+    let directory = URL(fileURLWithPath: dataHome).appendingPathComponent(".fine/bridge", isDirectory: true)
+    let peerSay: ((String, String) throws -> Void)? = peerExecutable().map { peer in
+        { name, text in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: peer)
+            process.arguments = ["say", name, text]
+            try process.run(); process.waitUntilExit()
+            if process.terminationStatus != 0 { throw CLIError(message: "peer say \(name) failed") }
+        }
+    }
+    return TabMessenger(rpc: { command, args in try send(command, args)["result"] ?? NSNull() },
+                        guards: TabGuards(directory: directory, sender: sender.key),
+                        sender: sender, peerSay: peerSay)
+}
+
+/// read/send/keys/msg/resolve/trust/untrust. Fine 탭은 앱이, 나머지 주소는 tmux-bridge가 맡는다.
+func runMessaging(_ group: String, _ shown: String, _ rest: [String]) throws -> Never {
+    let bridgeCommand = group == "send" ? "type" : group
+    switch MessageTarget(shown) {
+    case .bridge(let target):
+        try bridge(bridgeCommand, target, ["send", "msg", "message"].contains(group) ? [rest.joined(separator: " ")] : rest)
+    case .fineTab(let query, let address):
+        let fine = messenger()
+        let tab = try fine.tab(query, address: address)
+        switch group {
+        case "read":
+            guard let lines = Int(rest.first ?? "50") else { throw CLIError(message: "usage: fine read <tab> [lines]") }
+            print(try fine.read(tab, lines: lines))
+        case "send": try fine.type(tab, shown: shown, text: rest.joined(separator: " "))
+        case "keys": try fine.keys(tab, shown: shown, keys: rest)
+        case "msg", "message":
+            if case .peer(let name) = try fine.message(tab, shown: shown, text: rest.joined(separator: " ")) {
+                FileHandle.standardError.write(Data("fine: sent to sm session \(name) with peer (no Enter needed)\n".utf8))
+            }
+        case "resolve": print(tab.address)
+        case "trust": try fine.guards.trust(tab); print("trusted \(tab.address)")
+        case "untrust": fine.guards.untrust(tab); print("untrusted \(tab.address)")
+        default: throw CLIError(message: "unknown command: \(group)")
+        }
+    }
+    exit(0)
 }
 
 // MARK: - 인자 파싱
@@ -201,20 +243,10 @@ do {
         print("fine:" + tab.uuidString.lowercased()); exit(0)
     case ("read", _), ("resolve", _), ("trust", _), ("untrust", _):
         guard let target = sub else { throw CLIError(message: "usage: fine \(group) <target>") }
-        try bridge(group, target, rest)
+        try runMessaging(group, target, rest)
     case ("send", _), ("keys", _), ("msg", _), ("message", _):
         guard let target = sub, !rest.isEmpty else { throw CLIError(message: "usage: fine \(group) <target> <text/key…>") }
-        // sm 세션을 보는 Fine 탭에 하는 말은 peer로 간다 — 입력창에 치지 않으니 읽기·Enter 단계가 없다.
-        if group == "msg" || group == "message", isFineTab(target),
-           let held = smSession(of: target), let peer = peerExecutable() {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: peer)
-            process.arguments = ["say", held, rest.joined(separator: " ")]
-            try process.run(); process.waitUntilExit()
-            exit(process.terminationStatus)
-        }
-        try bridge(group == "send" ? "type" : group, target,
-                   group == "keys" ? rest : [rest.joined(separator: " ")])
+        try runMessaging(group, target, rest)
     default: break
     }
     switch (group, sub) {
