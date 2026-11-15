@@ -30,18 +30,28 @@ with tempfile.TemporaryDirectory(prefix='fine-e2e-', dir='/tmp') as directory:
                TMUX_BRIDGE_SOCKET=str(root/'tmux.sock'))
     for key in ('TMUX', 'TMUX_PANE', 'FINE_TAB_ID'):
         env.pop(key, None)
+    # Run from inside an agent, the caller's peer/sm identity would become the test's sender.
+    for key in [k for k in env if k.startswith(('PEER_', 'SM_'))]:
+        env.pop(key)
+    # FINE_HOME does not isolate the sm session layer or sm's notch (they live under the real home):
+    # without these the test app would start real sm sessions and post to the real notch.
+    env.update(FINE_SM_MODE='0', FINE_SM_NOTCH='0')
+    # A seol install has no tmux-bridge. Fine tabs must work with this PATH; only tmux targets need the bridge.
+    no_bridge_path = ':'.join(d for d in env['PATH'].split(':') if d and not (Path(d) / 'tmux-bridge').exists())
     env['PATH'] = str(BRIDGE.parent) + ':' + env['PATH']
     log = (root / 'app.log').open('w')
     app = subprocess.Popen([str(APP)], env=env, stdout=log, stderr=log)
-    def call(args, source=None, check=True):
+    def call(args, source=None, check=True, bridge_on_path=True):
         local = dict(env)
+        if not bridge_on_path:
+            local['PATH'] = no_bridge_path
         if source and source.startswith('fine:'):
             local['FINE_TAB_ID'] = source[5:]
         elif source:
             local['TMUX_PANE'] = source
         return subprocess.run([str(x) for x in args], env=local, capture_output=True, text=True, check=check)
-    def fine(*args, source=None, check=True):
-        return call([CLI] + list(args), source=source, check=check)
+    def fine(*args, source=None, check=True, bridge_on_path=True):
+        return call([CLI] + list(args), source=source, check=check, bridge_on_path=bridge_on_path)
     def bridge(*args, source=None, check=True):
         return call([BRIDGE] + list(args), source=source, check=check)
     def wait_for(fn):
@@ -59,7 +69,7 @@ with tempfile.TemporaryDirectory(prefix='fine-e2e-', dir='/tmp') as directory:
         wait_for(lambda: (root/'.fine/control.sock').is_socket())
         ping = json.loads(fine('--json', 'ping').stdout)
         assert ping['pid'] == app.pid, 'CLI reached a different app'
-        created = json.loads(fine('--json', 'new', '--harness', 'claude', '--model', 'default').stdout)
+        created = json.loads(fine('--json', '--no-focus', 'new', '--harness', 'claude', '--model', 'default').stdout)
         tab = created['id'].lower()
         addr = 'fine:' + tab
         text = wait_for(lambda: (s if 'FINE_READY' in s else None) if (s := fine('read', tab, '5').stdout) else None)
@@ -79,15 +89,34 @@ with tempfile.TemporaryDirectory(prefix='fine-e2e-', dir='/tmp') as directory:
         fine('read', '%0', '10', source=addr)
         fine('msg', '%0', 'from-Fine', source=addr)
         returned = fine('read', '%0', '10', source=addr).stdout
-        assert 'from-Fine' in returned and addr in returned
+        assert 'from-Fine' in returned and addr[:13] in returned, returned
         fine('keys', '%0', 'Enter', source=addr)
+        # Without tmux-bridge (a seol install): Fine tabs through the app, tmux targets refused with what is missing.
+        def plain(*args, **kw):
+            return fine(*args, bridge_on_path=False, **kw)
+        refused = plain('read', '%0', '10', check=False)
+        assert refused.returncode != 0 and 'tmux-bridge on PATH' in refused.stderr, refused.stderr
+        blind = plain('keys', tab, 'Enter', check=False)
+        assert blind.returncode != 0 and 'fine read' in blind.stderr, 'typed without a read: ' + blind.stderr
+        plain('read', tab, '5')
+        plain('send', tab, 'no-bridge')
+        wait_for(lambda: 'no-bridge' in plain('read', tab, '5').stdout)
+        plain('keys', tab, 'Enter')
+        assert plain('keys', tab, 'Enter', check=False).returncode != 0, 'a read was used twice'
+        plain('read', 'fine:' + tab[:8], '5', source=addr)
+        plain('msg', 'fine:' + tab[:8], 'hello-native', source=addr)
+        native = wait_for(lambda: (s if 'hello-native' in s else None) if (s := plain('read', tab, '10').stdout) else None)
+        assert '[from ' in native and 'reply: fine msg fine:' + tab[:8] in native, native
+        assert plain('resolve', tab[:8]).stdout.strip() == addr
         assert (root/'.fine/window-states.json').exists()
         assert real_inode is None or real_socket.stat().st_ino == real_inode, 'live Fine socket changed'
         evidence = {'isolated_home': str(root), 'app_pid': app.pid, 'tab': addr,
                     'screen_read': bool(text), 'pty_environment': tab in text,
                     'tmux_to_fine': 'from-tmux' in landed, 'fine_to_tmux': 'from-Fine' in returned,
-                    'read_guard_consumed': True, 'live_socket_preserved': True}
-        output = Path(__file__).resolve().parents[3] / '.smux/state/homenet/fine-isolated-e2e.json'
+                    'read_guard_consumed': True, 'live_socket_preserved': True,
+                    'fine_tabs_without_tmux_bridge': 'hello-native' in native}
+        output = Path(os.environ.get('FINE_E2E_EVIDENCE')
+                      or Path(__file__).resolve().parents[3] / '.smux/state/homenet/fine-isolated-e2e.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(evidence, indent=2))
         print(json.dumps(evidence, indent=2))
