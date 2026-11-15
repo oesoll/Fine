@@ -157,25 +157,6 @@ enum ControlCommands {
             if r.bool("focus") ?? true { focus(entry) }
             return describe(replacement, index: index(of: replacement, in: entry), in: entry, windowIndex: windowIndex)
 
-        case "tab.write":
-            let (entry, windowIndex, session, tabIndex) = try tab(r)
-            guard let text = r.string("text") else { throw fail("text required") }
-            try requireFingerprint(r, session)
-            guard session.write(Data(text.utf8)) else { throw fail("tab process is not running") }
-            return describe(session, index: tabIndex, in: entry, windowIndex: windowIndex)
-
-        case "tab.keys":
-            let (entry, windowIndex, session, tabIndex) = try tab(r)
-            guard let names = r.args["keys"] as? [String], !names.isEmpty else { throw fail("keys required") }
-            var payload = Data()
-            for name in names {
-                guard let bytes = ControlKeys.bytes(for: name) else { throw fail("unknown key: \(name)") }
-                payload.append(bytes)
-            }
-            try requireFingerprint(r, session)
-            guard session.write(payload) else { throw fail("tab process is not running") }
-            return describe(session, index: tabIndex, in: entry, windowIndex: windowIndex)
-
         case "home":
             let (entry, index) = try window(r)
             entry.state.showHome()
@@ -229,7 +210,7 @@ enum ControlCommands {
             let data = try JSONEncoder.pretty.encode(WindowStateStorage.shared.states)
             return try JSONSerialization.jsonObject(with: data)
 
-        case "appearance.toggle", "session.find", "conversations.list", "models.list", "session.new", "session.resume", "window.new", "tab.read", "tab.theme", "tab.transcript", "tab.attach":
+        case "appearance.toggle", "session.find", "conversations.list", "models.list", "session.new", "session.resume", "window.new", "tab.read", "tab.write", "tab.keys", "tab.theme", "tab.transcript", "tab.attach":
             throw fail("internal: async command reached sync dispatcher")
         default:
             throw fail("unknown command: \(r.command)")
@@ -330,6 +311,37 @@ enum ControlCommands {
             session.readTheme { text in
                 completion(text.map { .ok(["theme": $0]) } ?? .error("terminal not ready"))
             }
+            return true
+
+        case "tab.write", "tab.keys":
+            let (entry, windowIndex, session, tabIndex) = try tab(r)
+            let payload: Data
+            if r.command == "tab.write" {
+                guard let text = r.string("text") else { throw fail("text required") }
+                payload = Data(text.utf8)
+            } else {
+                guard let names = r.args["keys"] as? [String], !names.isEmpty else { throw fail("keys required") }
+                var bytes = Data()
+                for name in names {
+                    guard let key = ControlKeys.bytes(for: name) else { throw fail("unknown key: \(name)") }
+                    bytes.append(key)
+                }
+                payload = bytes
+            }
+            try requireFingerprint(r, session)
+            let result = describe(session, index: tabIndex, in: entry, windowIndex: windowIndex)
+            // sm 세션 탭은 가려지면 세션에서 떨어져 표면에 쓸 곳이 없다 — 입력은 세션 층으로 간다.
+            if let held = session.heldSessionName, let executable = SmSessionBridge.executable {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        try SmSessionBridge.input(held, payload, executable: executable)
+                        completion(.ok(result))
+                    } catch { completion(.error(String(describing: error))) }
+                }
+                return true
+            }
+            guard session.write(payload) else { throw fail("tab process is not running") }
+            completion(.ok(result))
             return true
 
         case "tab.read":

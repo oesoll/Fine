@@ -302,6 +302,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     private var isHeld: Bool { smSessionName != nil && SmSessionBridge.isAvailable }
 
+    /// 입력을 세션 층으로 보내야 하는 탭의 sm 세션 이름(`fine send/keys`). 직접 띄운 탭은 nil — 표면에 쓴다.
+    var heldSessionName: String? { isHeld ? smSessionName : nil }
+
     private func visibilityDidChange() {
         guard isHeld, started, startError == nil else { return }
         pendingLower?.cancel()

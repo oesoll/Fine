@@ -189,6 +189,25 @@ enum SmSessionBridge {
         return result.output
     }
 
+    /// 세션의 입력에 바이트를 넣는다(`fine send`·`fine keys`). 가려진 sm 탭은 붙어 있지 않아 Fine의 표면에 쓸 곳이
+    /// 없으므로 세션 층(`sm-session keys`)으로 보낸다. 블로킹 — 세션 층이 친 뒤 화면을 잠깐 기다린다.
+    ///
+    /// `sm-session keys`는 인자마다 키 이름(Enter, Esc, C-c …)이면 키로, 아니면 글로 친다. 그래서 유니코드 스칼라
+    /// 하나씩 넘긴다: 키 이름은 모두 두 글자 이상이라 한 글자는 언제나 글 그대로 들어간다("Enter"라는 글이 Enter가
+    /// 되지 않는다). Fine이 이미 바이트로 바꾼 키(\r, ESC [A …)도 같은 길로 간다.
+    static func input(_ name: String, _ data: Data, executable: String) throws {
+        guard !data.isEmpty else { return }
+        guard let text = String(data: data, encoding: .utf8), !text.unicodeScalars.contains("\0") else {
+            throw Failure(description: "입력이 UTF-8 글이 아니다(NUL은 세션 층으로 보낼 수 없다)")
+        }
+        let pieces = text.unicodeScalars.map { String($0) }
+        let result = try invoke(executable, ["keys", name] + pieces,
+                                environment: ProcessInfo.processInfo.environment, timeout: 15)
+        guard result.status == 0 else {
+            throw Failure(description: result.error.isEmpty ? "sm-session keys 실패" : result.error)
+        }
+    }
+
     struct Failure: Error, CustomStringConvertible {
         let description: String
     }

@@ -77,6 +77,38 @@ final class SmSessionBridgeTests: XCTestCase {
         XCTAssertNotNil(opencode.env["FINE_OPENCODE"])
     }
 
+    /// 가려진 sm 탭에 치는 글은 세션 층으로 간다. 한 글자씩 넘겨서, "Enter"라는 글이 Enter 키가 되거나
+    /// "--json"이 세션 층의 옵션으로 먹히지 않는다. Fine이 바꾼 키 바이트(\r, ESC [A)도 그대로 닿는다.
+    func testInputReachesTheSessionLayerOneScalarAtATime() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fine-input-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("args")
+        let fake = dir.appendingPathComponent("sm-session")
+        try """
+        #!/bin/sh
+        for a in "$@"; do printf '%s\\0' "$a"; done > '\(log.path)'
+        [ "$2" = gone ] && { echo "gone is not running" >&2; exit 1; }
+        exit 0
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        func arguments() throws -> [String] {
+            try String(contentsOf: log, encoding: .utf8).split(separator: "\0", omittingEmptySubsequences: false)
+                .dropLast().map(String.init)
+        }
+
+        try SmSessionBridge.input("fine-1a2b3c4d", Data("Enter --json 한".utf8) + Data([13]), executable: fake.path)
+        XCTAssertEqual(try arguments(), ["keys", "fine-1a2b3c4d"] + "Enter --json 한".map(String.init) + ["\r"])
+
+        try SmSessionBridge.input("fine-1a2b3c4d", Data("\u{1b}[A".utf8), executable: fake.path)
+        XCTAssertEqual(try arguments(), ["keys", "fine-1a2b3c4d", "\u{1b}", "[", "A"])
+
+        XCTAssertThrowsError(try SmSessionBridge.input("gone", Data("x".utf8), executable: fake.path)) { error in
+            XCTAssertTrue(String(describing: error).contains("not running"))
+        }
+        XCTAssertThrowsError(try SmSessionBridge.input("fine-1a2b3c4d", Data([0x61, 0]), executable: fake.path))
+    }
+
     func testListRowsCarryTheConversation() {
         let rows = SmSessionBridge.parseRows("""
         {"sessions": [{"name": "fine-1a2b3c4d", "status": "running", "kind": "claude", "session": "s-1"},
