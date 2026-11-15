@@ -1,6 +1,6 @@
 ---
 name: fine
-description: Fine macOS 앱의 탭·대화·터미널을 fine CLI로 제어하거나 Fine과 tmux·원격 smux 사이에서 메시지를 주고받을 때 사용한다.
+description: Fine macOS 앱의 탭·대화·터미널을 fine CLI로 제어하거나 Fine 탭의 화면을 읽고 칠 때 사용한다. Fine 탭 에이전트에게 말을 거는 일은 sm 세션이면 peer say가 맡는다.
 ---
 
 # Fine
@@ -9,18 +9,24 @@ description: Fine macOS 앱의 탭·대화·터미널을 fine CLI로 제어하�
 
 ## 주소와 대화
 
-Fine 탭의 이름·ID는 `fine read <tab>`로, tmux 패널은 `%id` 또는 `tmux:label`로, 원격은 `arch:label` 또는 `mac:fine:<UUID>`로 지정한다. `fine resolve <target>`은 고정 주소를 돌려준다. `fine id`는 현재 탭의 `fine:<UUID>` 주소다. tmux 안에서는 smux 발신자가 `TMUX_PANE`을 우선하고, 그 밖의 Fine 탭에서는 `FINE_TAB_ID`를 쓴다.
+Fine 탭은 이름·index·ID로, 또는 `fine:<UUID 접두사>`로 지정한다(접두사는 탭 하나에만 맞아야 한다). `fine resolve <tab>`은 고정 주소 `fine:<UUID>`를, `fine id`는 지금 탭의 주소를 돌려준다.
+
+sm 세션을 보는 탭(`fine --json tabs`의 `smSession`)의 에이전트와는 `peer say <이름> "…"`로 말한다. `fine msg`도 그런 탭에는 peer로 보낸다. 화면에 치지 않으므로 사람이 쓰던 초안이나 선택 화면을 건드리지 않고, 읽기도 Enter도 필요 없다.
+
+그 밖의 탭(Fine이 직접 띄운 터미널)은 화면에 친다. 치기 전에 반드시 읽는다. 선택·승인 화면에 보지 않고 친 Enter는 사람이 할 결정을 대신한다.
 
 ```bash
-fine read <target> 20
-fine msg <target> '검토 결과입니다.'
-fine read <target> 20
-fine keys <target> Enter
+fine read <tab> 20
+fine msg <tab> '검토 결과입니다.'
+fine read <tab> 20
+fine keys <tab> Enter
 ```
 
-`fine send`는 헤더 없이 글자만 입력한다. `keys Enter`는 제출이다. 둘 다 앞선 읽기를 소비하므로 다음 행동 전에 다시 읽는다. 탭·프로세스가 바뀌거나 읽은 지 600초가 지나면 거부된다. 이 상태와 trust는 tmux-bridge가 공통 관리한다.
+`fine send`는 꼬리표 없이 글자만 넣고, `fine msg`는 `[from 이름@fine:1a2b3c4d]` 꼬리표를 붙인다(첫 메시지에만 `reply: fine msg …` 답장 명령이 붙는다). `keys Enter`가 제출이다. send·keys·msg는 같은 발신자의 앞선 읽기 하나를 소비하므로 다음 행동 전에 다시 읽는다. 탭의 프로세스가 바뀌었거나 읽은 지 600초가 지났으면 거부된다. 발신자는 `FINE_TAB_ID`(Fine 탭 안) 또는 `PEER_NAME`(sm 세션 안)이고, 기록은 `~/.fine/bridge`에 있다.
 
-같은 Fine 창 안은 자유롭게 대화한다. 다른 창·tmux·다른 호스트로 보내려면 대화 범위에 대한 사용자 승인을 받은 뒤 `fine trust <target>`으로 기록한다. 이미 이 대화에서 승인됐으면 다시 묻지 않는다. 수신자는 자동 역방향 trust로 답장할 수 있다. `[smux ...; reply: tmux-bridge msg mac:fine:...]`를 받으면 헤더의 전체 주소로 답장한다. 에이전트에게 제출한 뒤 답장을 기다리며 화면을 반복 조회하지 않는다.
+같은 Fine 창 안은 자유롭다. 다른 창의 탭에 치려면 사용자 승인을 받은 뒤 `fine trust <tab>`으로 남긴다. 메시지를 받은 탭은 승인 없이 답장할 수 있다. 에이전트에게 제출한 뒤 답장을 기다리며 화면을 반복 조회하지 않는다.
+
+tmux 패널(`%id`, `tmux:label`)과 다른 호스트 주소(`arch:label`, `mac:fine:<UUID>`)는 tmux-bridge가 PATH에 있을 때만 그쪽으로 넘어간다. 없으면 무엇이 필요한지 말하고 끝난다. 다른 기계의 에이전트에게는 `peer say NAME@HOST`가 길이다.
 
 ## 화면과 대화 기록
 
@@ -33,4 +39,4 @@ fine keys <target> Enter
 
 제어 소켓은 `~/.fine/control.sock`이다. CLI가 연결되지 않으면 `fine ping`과 실행 중인 빌드부터 확인한다. 업데이트한 빌드는 앱을 다시 열어야 적용된다; 현재 작업에 재시작 승인이 있으면 그대로 진행한다.
 
-테스트 앱은 **`FINE_HOME`으로 데이터 경로를 명시**한다. macOS Foundation은 셸의 HOME 변경만으로 격리되지 않는다. 저장소의 `scripts/test-bridge-e2e.py`는 별도 데이터·하네스 스텁·tmux 서버를 사용하며 실제 앱 소켓이 유지됐는지도 확인한다.
+테스트 앱은 **`FINE_HOME`으로 데이터 경로를 명시**한다. macOS Foundation은 셸의 HOME 변경만으로 격리되지 않는다. sm 세션 층과 sm 노치는 `FINE_HOME`으로 격리되지 않으므로 `FINE_SM_MODE=0 FINE_SM_NOTCH=0`도 준다. 저장소의 `scripts/test-bridge-e2e.py`는 별도 데이터·하네스 스텁·tmux 서버를 사용하고, tmux-bridge가 없는 PATH로도 Fine 탭을 다뤄 보며, 실제 앱 소켓이 유지됐는지도 확인한다(증거 파일 위치는 `FINE_E2E_EVIDENCE`).
