@@ -10,11 +10,10 @@ final class SmSessionBridgeTests: XCTestCase {
     }
 
     func testClaudeTabSpawnsThroughCcvWithFinesFlags() throws {
-        try XCTSkipUnless(QuickSessionPolicy.usesCcvWrapper, "ccv not installed here")
         let configuration = QuickSessionConfiguration.defaultConfiguration(for: .claude)
         let blank = try XCTUnwrap(SmSessionBridge.spawn(name: "fine-1a2b3c4d", tabID: tab, launch: .initialPrompt("안녕"),
                                                        configuration: configuration, workingDirectory: "/tmp",
-                                                       path: "/usr/bin:/bin"))
+                                                       path: "/usr/bin:/bin", usesWrapper: true))
         XCTAssertEqual(blank.kind, "claude")
         XCTAssertEqual(blank.args, ["-y", "--", "안녕"])
         XCTAssertEqual(blank.env["FINE_TAB_ID"], tab.uuidString.lowercased())
@@ -28,12 +27,35 @@ final class SmSessionBridgeTests: XCTestCase {
                                                proxyEnabled: false)
         let resumed = try XCTUnwrap(SmSessionBridge.spawn(name: "fine-1a2b3c4d", tabID: tab,
                                                          launch: .resume(sessionId: "abc"), configuration: chosen,
-                                                         workingDirectory: "/tmp", path: ""))
+                                                         workingDirectory: "/tmp", path: "", usesWrapper: true))
         XCTAssertEqual(resumed.args.prefix(2), ["-ry", "abc"])
         XCTAssertTrue(resumed.args.contains("--model") && resumed.args.contains("claude-opus-5-5"))
         let arguments = resumed.arguments
         XCTAssertEqual(Array(arguments.prefix(4)), ["spawn", "fine-1a2b3c4d", "--kind", "claude"])
         XCTAssertEqual(arguments.drop { $0 != "--" }.dropFirst().first, "-ry")
+    }
+
+    /// ccv가 없는 맥(seol 공개 설치)에서도 Claude 탭은 sm 세션이 된다 — 앱을 꺼도 대화가 산다. 인자는 같은 줄임말이고
+    /// peer-session이 순정 claude의 플래그로 바꾼다. PEER_WRAPPER는 넘기지 않는다: 그 자리에 claude를 두면
+    /// ccv를 기대하는 peer-session이 -y를 그대로 claude에 넘긴다.
+    func testClaudeTabWithoutCcvStillBecomesASession() throws {
+        let configuration = QuickSessionConfiguration.defaultConfiguration(for: .claude)
+        let blank = try XCTUnwrap(SmSessionBridge.spawn(name: "fine-1a2b3c4d", tabID: tab, launch: .blank,
+                                                       configuration: configuration, workingDirectory: "/tmp",
+                                                       path: "/usr/bin:/bin", usesWrapper: false))
+        XCTAssertEqual(blank.kind, "claude")
+        XCTAssertEqual(blank.args, ["-y"])
+        XCTAssertNil(blank.env["PEER_WRAPPER"])
+        XCTAssertEqual(blank.env["FINE_TAB_ID"], tab.uuidString.lowercased())
+
+        let resumed = try XCTUnwrap(SmSessionBridge.spawn(name: "fine-1a2b3c4d", tabID: tab,
+                                                         launch: .resume(sessionId: "abc"), configuration: configuration,
+                                                         workingDirectory: "/tmp", path: "", usesWrapper: false))
+        XCTAssertEqual(resumed.args, ["-ry", "abc"])
+        let latest = try XCTUnwrap(SmSessionBridge.spawn(name: "fine-1a2b3c4d", tabID: tab, launch: .resumeLatest,
+                                                        configuration: configuration, workingDirectory: "/tmp",
+                                                        path: "", usesWrapper: false))
+        XCTAssertEqual(latest.args, ["-y", "--continue"])
     }
 
     func testCodexAndOtherEngines() throws {

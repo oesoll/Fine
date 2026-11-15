@@ -8,7 +8,7 @@ import Foundation
 /// 거꾸로 가져오는 것은 "어느 앱이 붙어 있느냐"만 바뀌는 일이다.
 ///
 /// 규칙: Fine에서 탭을 닫으면 에이전트가 실제로 끝난다(`sm-session stop`). Fine을 끄거나 다시
-/// 띄우는 것은 떼기만 한다. sm 세션 층이 없는 기계(공개 Fine)는 지금처럼 직접 띄운다.
+/// 띄우는 것은 떼기만 한다. sm 세션 층이 없는 기계(Fine만 받은 경우)는 지금처럼 직접 띄운다.
 enum SmSessionBridge {
     /// sm 세션 층의 실행 파일. `FINE_SM_SESSION`으로 바꾸거나(시험) `FINE_SM_MODE=0`으로 끈다.
     static var executable: String? {
@@ -44,7 +44,7 @@ enum SmSessionBridge {
         var cwd: String
         /// 세션 기록에 남아 재부팅 뒤 되살릴 때도 쓰이는 환경. 값만 넘기고 비밀은 넣지 않는다.
         var env: [String: String]
-        /// ccv/ccx(또는 셸)에 그대로 가는 인자.
+        /// peer-session에 가는 인자. -y/-ry는 ccv/ccx의 줄임말이고, 런처가 없으면 peer-session이 순정 플래그로 바꾼다.
         var args: [String]
 
         var arguments: [String] {
@@ -62,7 +62,8 @@ enum SmSessionBridge {
         launch: QuickLaunch,
         configuration: QuickSessionConfiguration,
         workingDirectory: String,
-        path: String
+        path: String,
+        usesWrapper: Bool = QuickSessionPolicy.usesCcvWrapper
     ) -> Spawn? {
         var env = QuickSessionPolicy.environment(for: launch, configuration: configuration)
         env["FINE_TAB_ID"] = tabID.uuidString.lowercased()   // sm-session where가 Fine 탭을 찾는 고리
@@ -73,7 +74,7 @@ enum SmSessionBridge {
         env["LANG"] = inherited["LANG"] ?? "\(Locale.current.identifier).UTF-8"
         // 사용자가 Fine에 준 렌더러 선택은 탭에도(시험은 0으로 fullscreen 판정을 건드리지 않는다 — 시험 파일 참고).
         if let renderer = inherited["CLAUDE_CODE_NO_FLICKER"] { env["CLAUDE_CODE_NO_FLICKER"] = renderer }
-        // 깨끗하게 띄운 Fine의 PATH에는 ccv·ccx(~/myworld)가 없다. 런처 폴더를 앞에 둔다.
+        // 깨끗하게 띄운 Fine의 PATH에는 ccv·ccx(~/myworld)가 없다. 런처 폴더(ccv가 없으면 claude의 폴더)를 앞에 둔다.
         let launcherDirectory = (QuickSessionPolicy.ccvExecutablePath as NSString).deletingLastPathComponent
         env["PATH"] = ([launcherDirectory] + path.split(separator: ":").map(String.init))
             .reduce(into: [String]()) { if !$1.isEmpty && !$0.contains($1) { $0.append($1) } }
@@ -81,8 +82,9 @@ enum SmSessionBridge {
         let model = !configuration.isDefaultModel
         switch configuration.harness {
         case .claude:
-            guard QuickSessionPolicy.usesCcvWrapper else { return nil }
-            env["PEER_WRAPPER"] = QuickSessionPolicy.ccvExecutablePath   // peer-session이 이 경로로 ccv를 띄운다
+            // ccv가 있는 맥은 그것으로 띄운다(peer-session이 이 경로로 ccv를 부른다). 없으면 순정 claude다 —
+            // 세션 층의 peer-session이 아래의 -y/-ry ID를 claude 자신의 플래그로 바꿔 넘긴다(oesoll/seol#2).
+            if usesWrapper { env["PEER_WRAPPER"] = QuickSessionPolicy.ccvExecutablePath }
             var args: [String]
             switch launch {
             case .resume(let id): args = ["-ry", id]
