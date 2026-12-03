@@ -20,7 +20,7 @@ final class ConversationPagingTests: XCTestCase {
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(i))], ofItemAtPath: file.path)
         }
         let scanner = QuickConversationScanner(transcriptsDirectory: directory, sessionStore: nil)
-        await refresh(scanner) { scanner.rescan() }
+        await refresh(scanner) { scanner.showRecents(true, in: UUID()) }
         XCTAssertEqual(scanner.conversations.count, 30)
         XCTAssertEqual(scanner.conversations.first?.title, "대화 64")
         XCTAssertTrue(scanner.hasMore)
@@ -48,6 +48,33 @@ final class ConversationPagingTests: XCTestCase {
         while scanner.isLoading { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(scanner.metadataBytesRead, allBytes)
         print("Paging fixture: 65 files; first page \(coldBytes) bytes; unchanged refresh 0 bytes")
+    }
+
+    @MainActor
+    func testHiddenRecentListOnlyReadsOpenTitles() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let tracked = UUID().uuidString
+        let record = Data((#"{"type":"ai-title","aiTitle":"열린 대화"}"# + "\n").utf8)
+        try record.write(to: directory.appendingPathComponent(tracked + ".jsonl"))
+        let other = Data((#"{"type":"ai-title","aiTitle":"지난 대화"}"# + "\n").utf8)
+        try other.write(to: directory.appendingPathComponent(UUID().uuidString + ".jsonl"))
+        let scanner = QuickConversationScanner(transcriptsDirectory: directory, sessionStore: nil)
+        defer { scanner.stop() }
+        let title = expectation(description: "open tab title updated")
+        let subscription = scanner.$aiTitlesBySessionId.filter { $0[tracked] == "열린 대화" }.prefix(1)
+            .sink { _ in title.fulfill() }
+        scanner.track(sessionID: tracked, owner: UUID())
+        await fulfillment(of: [title], timeout: 5)
+        XCTAssertEqual(scanner.metadataBytesRead, record.count)
+        XCTAssertTrue(scanner.conversations.isEmpty)
+        XCTAssertFalse(scanner.isLoading)
+        let window = UUID()
+        await refresh(scanner) { scanner.showRecents(true, in: window) }
+        XCTAssertEqual(scanner.metadataBytesRead, record.count + other.count)
+        XCTAssertEqual(scanner.conversations.count, 2)
+        withExtendedLifetime(subscription) {}
     }
 
     @MainActor

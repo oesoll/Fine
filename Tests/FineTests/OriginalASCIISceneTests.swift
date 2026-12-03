@@ -1,10 +1,32 @@
 import AppKit
 import CryptoKit
+import SwiftUI
 import WebKit
 import XCTest
 @testable import Fine
 
 final class OriginalASCIISceneTests: XCTestCase {
+    @MainActor
+    func testOnlyTheVisibleAnimatedBackdropMountsWebKit() throws {
+        try XCTSkipIf(NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+                      "The system has disabled artwork")
+        func containsWebView(_ view: NSView) -> Bool {
+            view is WKWebView || view.subviews.contains(where: containsWebView)
+        }
+        let frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        for (scene, behindTerminal, usesWebKit) in [(HomeBackground.lanternLake, true, false),
+                                                   (.plain, false, false), (.photo, false, false),
+                                                   (.lanternLake, false, true)] {
+            let backdrop = QuickHomeBackdrop(selection: scene, blurAll: behindTerminal)
+            let host = NSHostingView(rootView: backdrop)
+            window.contentView = host
+            host.frame = frame
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(containsWebView(host), usesWebKit, "\(scene), behind terminal \(behindTerminal)")
+        }
+    }
+
     func testBundledSourcesAreTheUnmodifiedUpstreamAndIncludeTheLicense() throws {
         let folder = try XCTUnwrap(OriginalASCIISceneNSView.resourceURL).deletingLastPathComponent()
         let vendor = folder.appendingPathComponent("ascii-rest")

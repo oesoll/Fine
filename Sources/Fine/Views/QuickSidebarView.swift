@@ -177,9 +177,6 @@ struct QuickSidebarView: View {
         }
         // 홈의 장면이 깔린 배경이면, 대화 탭에서도 사이드바는 그 장면 위의 막이다.
         .background { GlassSidebarBackground(overArtwork: showsArtwork, floating: floating) }
-        .onAppear {
-            recentScanner.start()
-        }
     }
 
     private var recentHandle: some View {

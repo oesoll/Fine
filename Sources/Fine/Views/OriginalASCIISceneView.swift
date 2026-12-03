@@ -6,9 +6,6 @@ import WebKit
 struct OriginalASCIISceneView: NSViewRepresentable {
     var scene: ASCIIScene = .mistyForest
     var reduceMotion: Bool
-    var isActive = true
-    /// 멈춘 채 마지막 장면만 둔다(대화 탭 뒤). 화면에는 흐린 정지 화면이 남는다.
-    var isPaused = false
     /// 왼쪽에서부터 이 폭(pt)만큼 장면을 흐린다 — 반투명한 사이드바 밑.
     var blurBand: CGFloat = 0
     var onPresented: ((ASCIIScene) -> Void)? = nil
@@ -19,8 +16,6 @@ struct OriginalASCIISceneView: NSViewRepresentable {
 
     func updateNSView(_ view: OriginalASCIISceneNSView, context: Context) {
         view.reduceMotion = reduceMotion
-        view.isActive = isActive
-        view.isPaused = isPaused
         view.onPresented = onPresented
         view.blurBand = blurBand
         view.setScene(scene)
@@ -36,8 +31,6 @@ final class OriginalASCIISceneNSView: NSView, WKNavigationDelegate {
     static let resourceURL = Bundle.module.url(forResource: "scene", withExtension: "html", subdirectory: "Scenes")
     let webView: WKWebView
     var reduceMotion = false
-    var isActive = true
-    var isPaused = false
     var onPresented: ((ASCIIScene) -> Void)?
     private(set) var isReady = false
     private(set) var scene: ASCIIScene
@@ -98,19 +91,16 @@ final class OriginalASCIISceneNSView: NSView, WKNavigationDelegate {
 
     private func applyBlurBand() {
         guard isReady else { return }
-        // 사이드바 띠는 6px, 대화 탭 뒤에서 장면 전체를 흐릴 때는 10px.
-        let all = !blurBand.isFinite
-        let width = all ? "100%" : "\(max(0, Int(blurBand.rounded())))px"
-        let filter = all ? "blur(10px) saturate(1.2)" : "blur(6px) saturate(1.2)"
-        let script = "(function (b) { b.style.width = '\(width)'; b.style.webkitBackdropFilter = '\(filter)'; b.style.backdropFilter = '\(filter)'; })(document.getElementById('sidebar-blur'))"
+        let width = max(0, Int(blurBand.rounded()))
+        let script = "document.getElementById('sidebar-blur').style.width = '\(width)px'"
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
     func setScene(_ next: ASCIIScene) {
         guard next != scene else {
-            if isActive && presentedScene == next {
+            if presentedScene == next {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.scene == next, self.isActive else { return }
+                    guard let self, self.scene == next else { return }
                     self.onPresented?(next)
                 }
             }
@@ -125,7 +115,7 @@ final class OriginalASCIISceneNSView: NSView, WKNavigationDelegate {
         webView.evaluateJavaScript("window.fineScene.setScene('\(target.rawValue)', \(animated))") { [weak self] _, error in
             guard let self, error == nil, self.scene == target else { return }
             self.presentedScene = target
-            if self.isActive { self.onPresented?(target) }
+            self.onPresented?(target)
         }
     }
 
@@ -143,7 +133,7 @@ final class OriginalASCIISceneNSView: NSView, WKNavigationDelegate {
     func updatePlayback() {
         guard isReady else { return }
         let visible = window.map { $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible) } ?? false
-        let next = Self.shouldAnimate(visible: visible && isActive && !isPaused && !isHiddenOrHasHiddenAncestor,
+        let next = Self.shouldAnimate(visible: visible && !isHiddenOrHasHiddenAncestor,
                                       reduceMotion: reduceMotion,
                                       lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         guard next != playing else { return }

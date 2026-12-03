@@ -8,6 +8,7 @@ struct ContentView: View {
     @AppStorage("fineAppearance") private var appearance = FineAppearance.system.rawValue
     @AppStorage("sidebarWidth") private var sidebarWidth = Double(FineTheme.sidebarWidth)
     @AppStorage(SidebarCollapse.storageKey) private var sidebarCollapsed = false
+    @AppStorage("recentConversationsExpanded") private var recentExpanded = true
     @State private var sidebarPeeking = false
     @State private var peekHide: DispatchWorkItem?
     /// 감상 모드(홈 배경을 눌러 UI를 숨김). 홈에서만 의미가 있다.
@@ -30,8 +31,7 @@ struct ContentView: View {
 
     private var workspace: some View {
         ZStack {
-            // 홈 배경이 장면이면 홈은 대화 탭 뒤에서도 살아 있다 — 장면이 끊기지 않고 돌고,
-            // 사이드바는 전환 때 아무것도 바뀌지 않는다. 내용(인사말·입력창)만 숨는다.
+            // 장면 위에 탭을 열어도 배경과 홈 입력 초안은 유지한다.
             if appState.selectedSession == nil || artwork {
                 QuickHomeView()
                     .environment(\.homeInBackground, appState.selectedSession != nil)
@@ -99,6 +99,7 @@ struct ContentView: View {
         // 나가고, 호버하면 같은 사이드바가 작업부 위로 들어온다. 둘을 갈아 끼우면 고정 순간에
         // 한쪽이 빠지고 한쪽이 들어오는 움직임이 보였다.
         let shown = (!sidebarCollapsed || sidebarPeeking) && !homeUIHidden
+        let needsRecents = (appState.selectedSession == nil && !homeUIHidden) || (shown && recentExpanded)
         ZStack(alignment: .topLeading) {
             if liquid {
                 // 사이드바 = 메인 영역의 거울(SEOL 11/12). 메인 영역을 통째로 자기 호스팅 뷰 하나에 담고, 거기에
@@ -212,9 +213,14 @@ struct ContentView: View {
             if sceneWindowStateID == nil {
                 sceneWindowStateID = appState.windowStateID
             }
-            QuickConversationScanner.shared.start()
             WindowOpener.register(openWindow)
             WindowRestorer.openRemainingWindowsIfNeeded(openWindow)
+        }
+        .onChange(of: needsRecents, initial: true) { _, visible in
+            QuickConversationScanner.shared.showRecents(visible, in: appState.windowStateID)
+        }
+        .onDisappear {
+            QuickConversationScanner.shared.showRecents(false, in: appState.windowStateID)
         }
     }
 }

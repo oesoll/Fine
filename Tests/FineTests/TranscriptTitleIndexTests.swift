@@ -65,6 +65,43 @@ final class TranscriptTitleIndexTests: XCTestCase {
         }
     }
 
+    func testRestoredIndexReadsOnlyAppendsAndDetectsRewrites() throws {
+        let url = directory.appendingPathComponent("session.jsonl")
+        let cache = directory.appendingPathComponent("cache/titles.plist")
+        let first = Data((#"{"type":"ai-title","aiTitle":"first"}"# + "\n").utf8)
+        try first.write(to: url)
+        var cold = TranscriptTitleIndex(cacheURL: cache)
+        XCTAssertEqual(cold.metadata(for: url)?.title, "first")
+        cold.saveIfNeeded()
+        var restored = TranscriptTitleIndex(cacheURL: cache)
+        XCTAssertEqual(restored.metadata(for: url)?.title, "first")
+        XCTAssertEqual(restored.bytesRead, 0)
+        let second = Data((#"{"type":"ai-title","aiTitle":"other"}"# + "\n").utf8)
+        try append(second, to: url)
+        XCTAssertEqual(restored.metadata(for: url)?.title, "other")
+        XCTAssertEqual(restored.bytesRead, second.count)
+        restored.saveIfNeeded()
+        try (second + first).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(10)], ofItemAtPath: url.path)
+        var rewritten = TranscriptTitleIndex(cacheURL: cache)
+        XCTAssertEqual(rewritten.metadata(for: url)?.title, "first")
+        XCTAssertEqual(rewritten.bytesRead, first.count + second.count)
+    }
+
+    func testIncompleteTranscriptIsRecheckedAcrossLaunches() throws {
+        let url = directory.appendingPathComponent("partial.jsonl")
+        let cache = directory.appendingPathComponent("titles.plist")
+        let partial = Data(#"{"type":"ai-title","aiTitle":"unfinished"#.utf8)
+        try partial.write(to: url)
+        var cold = TranscriptTitleIndex(cacheURL: cache)
+        XCTAssertNil(cold.metadata(for: url)?.title)
+        cold.saveIfNeeded()
+        XCTAssertNil(try Data(contentsOf: cache).range(of: partial))
+        try append(Data("\"}\n".utf8), to: url)
+        var restored = TranscriptTitleIndex(cacheURL: cache)
+        XCTAssertEqual(restored.metadata(for: url)?.title, "unfinished")
+    }
+
     private func append(_ data: Data, to url: URL) throws {
         let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }

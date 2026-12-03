@@ -13,7 +13,8 @@ struct QuickConversation: Identifiable, Equatable {
 
 /// Metadata-only, demand-paged recent conversations shared by all windows.
 final class QuickConversationScanner: ObservableObject {
-    static let shared = QuickConversationScanner()
+    static let shared = QuickConversationScanner(indexCacheURL:
+        FinePaths.home.appendingPathComponent(".fine/cache/transcript-titles-v1.plist"))
     static let refreshInterval: TimeInterval = 5
     static let pageSize = 30
 
@@ -24,18 +25,22 @@ final class QuickConversationScanner: ObservableObject {
     private(set) var metadataBytesRead = 0
     private var requestedCount = pageSize
     private var trackedSessions: [UUID: String] = [:]
-    private var rescanPending = false
-    private var titleIndex = TranscriptTitleIndex()
+    private var windowsShowingRecents = Set<UUID>()
+    private var scanning = false
+    private var pendingRecents: Bool?
+    private var titleIndex: TranscriptTitleIndex
     private let transcriptsDirectory: URL
     private let queue = DispatchQueue(label: "Fine.QuickConversations", qos: .utility)
     private var timer: Timer?
     private let sessionStore: HarnessSessionStore?
     private let workingDirectory: String
     init(transcriptsDirectory: URL = QuickConversationScanner.defaultTranscriptsDirectory(),
-         sessionStore: HarnessSessionStore? = .local, workingDirectory: String = QuickSessionPolicy.workingDirectory) {
+         sessionStore: HarnessSessionStore? = .local, workingDirectory: String = QuickSessionPolicy.workingDirectory,
+         indexCacheURL: URL? = nil) {
         self.transcriptsDirectory = transcriptsDirectory
         self.sessionStore = sessionStore
         self.workingDirectory = workingDirectory
+        self.titleIndex = TranscriptTitleIndex(cacheURL: indexCacheURL)
     }
 
     static func defaultTranscriptsDirectory() -> URL {
@@ -46,20 +51,30 @@ final class QuickConversationScanner: ObservableObject {
 
     func start() {
         guard timer == nil else { return }
-        rescan()
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
-            guard AppResourcePolicy.hasVisibleWindows else { return }
-            self?.rescan()
+            guard let self, AppResourcePolicy.hasVisibleWindows else { return }
+            self.refresh(recents: !self.windowsShowingRecents.isEmpty)
         }
         timer?.tolerance = 1
     }
 
     func stop() { timer?.invalidate(); timer = nil }
 
+    func showRecents(_ visible: Bool, in window: UUID) {
+        if visible {
+            guard windowsShowingRecents.insert(window).inserted else { return }
+            start()
+            if windowsShowingRecents.count == 1 { rescan() }
+        } else {
+            windowsShowingRecents.remove(window)
+        }
+    }
+
     func track(sessionID: String, owner: UUID) {
         guard trackedSessions[owner] != sessionID else { return }
         trackedSessions[owner] = sessionID
-        rescan()
+        start()
+        refresh(recents: !windowsShowingRecents.isEmpty)
     }
 
     func untrack(owner: UUID) { trackedSessions.removeValue(forKey: owner) }
@@ -70,27 +85,55 @@ final class QuickConversationScanner: ObservableObject {
         rescan()
     }
 
-    func rescan() {
-        guard !isLoading else { rescanPending = true; return }
-        isLoading = true
+    func rescan() { refresh(recents: true) }
+
+    private func refresh(recents: Bool) {
+        guard recents || !trackedSessions.isEmpty else { return }
+        guard !scanning else {
+            pendingRecents = (pendingRecents ?? false) || recents
+            return
+        }
+        scanning = true
+        if recents { isLoading = true }
         let limit = requestedCount
         let tracked = Set(trackedSessions.values)
         queue.async { [weak self] in
             guard let self else { return }
-            let result = Self.scanClaude(directory: self.transcriptsDirectory, limit: limit + 1,
-                                         tracked: tracked, index: &self.titleIndex)
-            let combined = Self.merged(result.rows, self.sessionStore?.recentConversations(workingDirectory: self.workingDirectory, limit: limit + 1) ?? [])
+            let page: [QuickConversation]
+            let titles: [String: String]
+            let more: Bool
+            if recents {
+                let result = Self.scanClaude(directory: self.transcriptsDirectory, limit: limit + 1,
+                                             tracked: tracked, index: &self.titleIndex)
+                let other = self.sessionStore?.recentConversations(workingDirectory: self.workingDirectory, limit: limit + 1) ?? []
+                let combined = Self.merged(result.rows, other)
+                page = Array(combined.prefix(limit))
+                titles = result.titles
+                more = result.hasMore || combined.count > limit
+            } else {
+                var trackedTitles: [String: String] = [:]
+                for id in tracked where UUID(uuidString: id) != nil {
+                    let url = self.transcriptsDirectory.appendingPathComponent(id + ".jsonl")
+                    trackedTitles[id] = self.titleIndex.metadata(for: url)?.aiTitle
+                }
+                titles = trackedTitles
+                page = []
+                more = false
+            }
+            self.titleIndex.saveIfNeeded()
             let bytes = self.titleIndex.bytesRead
             DispatchQueue.main.async {
-                let visible = Array(combined.prefix(limit))
-                if self.conversations != visible { self.conversations = visible }
-                if self.aiTitlesBySessionId != result.titles { self.aiTitlesBySessionId = result.titles }
-                self.hasMore = result.hasMore || combined.count > limit
+                if recents {
+                    if self.conversations != page { self.conversations = page }
+                    if self.hasMore != more { self.hasMore = more }
+                }
                 self.metadataBytesRead = bytes
-                self.isLoading = false
-                if self.rescanPending {
-                    self.rescanPending = false
-                    self.rescan()
+                if self.aiTitlesBySessionId != titles { self.aiTitlesBySessionId = titles }
+                self.scanning = false
+                if recents { self.isLoading = false }
+                if let next = self.pendingRecents {
+                    self.pendingRecents = nil
+                    self.refresh(recents: next)
                 }
             }
         }
@@ -124,22 +167,23 @@ final class QuickConversationScanner: ObservableObject {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
         )) ?? []
-        let descriptors = files.compactMap { file -> (URL, String, Date)? in
+        let descriptors = files.compactMap { file -> (String, Date)? in
             let id = file.deletingPathExtension().lastPathComponent
             // 숨긴 대화는 페이지 수에 넣지 않는다. 열린 탭의 제목(aiTitle)은 tracked로 따로 읽으므로 그대로다.
             guard file.pathExtension == "jsonl", UUID(uuidString: id) != nil, !hidden.contains(id) || tracked.contains(id),
                   let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return nil }
-            return (file, id, modified)
-        }.sorted { $0.2 == $1.2 ? $0.1 < $1.1 : $0.2 > $1.2 }
+            return (id, modified)
+        }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
         var rows: [QuickConversation] = []
         var titles: [String: String] = [:]
         var seenTitles = Set<String>()
         var retained = Set<String>()
         var hasMore = false
-        for (url, id, modified) in descriptors {
+        for (id, modified) in descriptors {
             let neededForPage = rows.count < limit
             if !neededForPage { hasMore = true }
             guard neededForPage || tracked.contains(id) else { continue }
+            let url = directory.appendingPathComponent(id + ".jsonl")
             retained.insert(url.path)
             guard let metadata = index.metadata(for: url) else { continue }
             if let title = metadata.aiTitle { titles[id] = title }

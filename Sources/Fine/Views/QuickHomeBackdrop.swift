@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// One live renderer survives scene changes. Static photo and theme layers fade
-/// independently; no WebView is ever flattened into SwiftUI's drawingGroup.
+/// The home animates the selected scene. A terminal uses its bundled still.
 struct QuickHomeBackdrop: View {
     var selection: HomeBackground? = nil
     var cardFrame = CGRect.zero
@@ -18,7 +17,6 @@ struct QuickHomeBackdrop: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
-    @State private var lastScene: ASCIIScene = .mistyForest
     static let paper = FinePalette.light.base
 
     var body: some View {
@@ -45,35 +43,33 @@ struct QuickHomeBackdrop: View {
                 if background == .photo && !reduceTransparency {
                     // 사진 장면은 사이드바 밑에서 따로 흐리지 않는다. 흐린 사본을 하나 더 그리면
                     // 20fps 캔버스가 둘이 된다 — 가벼움이 먼저다. 반투명 막만으로 비친다.
-                    NightSceneView(reduceMotion: reduceMotion, theme: theme)
+                    NightSceneView(reduceMotion: reduceMotion || blurAll, theme: theme)
                         .blur(radius: blurAll ? 10 : 0, opaque: true)
                         .transition(.opacity)
                 }
-                // 사이드바 밑 띠는 장면 페이지 안에서 흐린다(scene.html #sidebar-blur). 이미 도는
-                // 렌더러 하나가 안팎을 같은 박자로 움직이고, 추가 렌더러나 회색 막이 없다.
-                OriginalASCIISceneView(scene: background.scene ?? lastScene,
-                                       reduceMotion: reduceMotion, isActive: showArt,
-                                       // 대화 탭 뒤에서는 멈춘다. 60% 검은 유리와 화면 전체 블러 밑이라 움직임은
-                                       // 거의 보이지 않는데, 15fps마다 창 전체 블러를 다시 계산하느라 WebKit이
-                                       // CPU 28%를 썼다(11/03 측정, 배터리). 탭을 닫으면 멈춘 자리에서 다시 돈다.
-                                       isPaused: blurAll,
-                                       blurBand: blurAll ? .infinity : isCard || sidebarHidden ? 0 : overlay,
-                                       onPresented: onScenePresented)
-                    .frame(width: frame.width, height: frame.height)
-                    .background {
-                        if let image = HomeScenePreviews.shared.image(background.scene ?? lastScene) {
+                if showArt, let scene = background.scene {
+                    ZStack {
+                        if let image = HomeScenePreviews.shared.image(scene) {
                             Image(nsImage: image).resizable().scaledToFill()
                                 .frame(width: frame.width, height: frame.height)
+                                .saturation(blurAll ? 1.2 : 1)
+                                .blur(radius: blurAll ? 10 : 0, opaque: blurAll)
+                        }
+                        if !blurAll {
+                            OriginalASCIISceneView(scene: scene, reduceMotion: reduceMotion,
+                                                   blurBand: isCard || sidebarHidden ? 0 : overlay,
+                                                   onPresented: onScenePresented)
                         }
                     }
+                    .frame(width: frame.width, height: frame.height)
                     .clipped()
                     .mask {
                         if isCard { RoundedRectangle(cornerRadius: 12, style: .continuous) }
                         else { HomeSceneFade() }
                     }
                     .offset(x: frame.minX, y: frame.minY)
-                    .opacity(showArt ? 1 : 0)
                     .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 1), value: isCard)
+                }
                 if !reduceTransparency && background.isPanorama {
                     ZStack {
                         if palette.isDark { palette.sceneScrim }
@@ -104,7 +100,6 @@ struct QuickHomeBackdrop: View {
             .animation(reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.22), value: showArt)
             .animation(reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.22), value: background == .photo)
         }
-        .onChange(of: background) { _, next in if let scene = next.scene { lastScene = scene } }
         .clipped().allowsHitTesting(false).accessibilityHidden(true)
     }
 }
@@ -256,12 +251,14 @@ struct QuickHomePresentation<Content: View>: View {
         .fineOverlay(isPresented: $isBackgroundPickerPresented) {
             HomeBackgroundPicker(theme: theme, settings: backgrounds, isPresented: $isBackgroundPickerPresented)
         }
-        .onAppear { greetings.refreshIfNeeded(conversations: scanner.conversations, openTabs: openTabs) }
+        .onChange(of: inBackground, initial: true) { _, behindTerminal in
+            if !behindTerminal { greetings.refreshIfNeeded(conversations: scanner.conversations, openTabs: openTabs) }
+        }
         .onChange(of: background) { _, next in
             if next.scene == nil || !next.isPanorama { presentedBackground = next }
         }
         .onChange(of: scanner.conversations) { _, list in
-            greetings.refreshIfNeeded(conversations: list, openTabs: openTabs)
+            if !inBackground { greetings.refreshIfNeeded(conversations: list, openTabs: openTabs) }
         }
     }
 }

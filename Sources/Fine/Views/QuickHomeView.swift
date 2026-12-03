@@ -16,6 +16,7 @@ struct QuickHomeView: View {
     @State private var composerFlash = 0
     @ObservedObject private var recents = QuickConversationScanner.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.homeInBackground) private var behindTerminal
 
     /// - Parameter finding: 돋보기 모드로 시작한다.
     init(finding: Bool = false) {
@@ -55,20 +56,18 @@ struct QuickHomeView: View {
                 isLoading: modelCatalog.isLoading
             )
         }
-        .onAppear {
+        .task(id: behindTerminal ? nil : harness) {
+            guard !behindTerminal else { return }
             modelCatalog.refresh(harness: harness)
-        }
-        .task(id: harness) {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(180))
                 guard !Task.isCancelled else { return }
                 if AppResourcePolicy.hasVisibleWindows { modelCatalog.refresh(harness: harness) }
             }
         }
-        .onChange(of: harness) { _, newHarness in
+        .onChange(of: harness) {
             selectedModelID = QuickModelOption.defaultID
             proxyEnabled = false
-            modelCatalog.refresh(harness: newHarness)
             persistSelection()
         }
         .onChange(of: selectedModelID) { _, _ in

@@ -5,7 +5,7 @@ import Foundation
 /// files are treated as append-only JSONL; a future in-place editor would need
 /// a version marker or explicit invalidation. Oversized tool records are skipped at a bounded line size.
 struct TranscriptTitleIndex {
-    struct Metadata: Equatable {
+    struct Metadata: Codable, Equatable {
         var aiTitle: String?
         var firstUserTitle: String?
         /// 마지막으로 말을 주고받은 시각. 파일 수정 시각은 resume이 덧붙이는 기록(cost-state 등)으로도
@@ -13,7 +13,8 @@ struct TranscriptTitleIndex {
         var lastActivity: Date?
         var title: String? { aiTitle ?? firstUserTitle }
     }
-    private struct Entry {
+    private struct Entry: Codable {
+        enum CodingKeys: String, CodingKey { case offset, modified, inode, metadata }
         var offset: UInt64 = 0
         var modified: Date = .distantPast
         var inode: UInt64 = 0
@@ -35,8 +36,18 @@ struct TranscriptTitleIndex {
         return formatter
     }()
     private var entries: [String: Entry] = [:]
+    private let cacheURL: URL?
+    private var cacheChanged = false
     private(set) var bytesRead = 0
     var cachedFileCount: Int { entries.count }
+
+    init(cacheURL: URL? = nil) {
+        self.cacheURL = cacheURL
+        if let cacheURL, let data = try? Data(contentsOf: cacheURL),
+           let saved = try? PropertyListDecoder().decode([String: Entry].self, from: data) {
+            entries = saved
+        }
+    }
 
     mutating func metadata(for url: URL) -> Metadata? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -44,7 +55,8 @@ struct TranscriptTitleIndex {
               let modified = attributes[.modificationDate] as? Date else { return nil }
         let length = size.uint64Value
         let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        var entry = entries[url.path] ?? Entry()
+        let previous = entries[url.path]
+        var entry = previous ?? Entry()
         if entry.inode != inode || length < entry.offset || (length == entry.offset && modified != entry.modified) {
             entry = Entry()
         }
@@ -64,6 +76,9 @@ struct TranscriptTitleIndex {
         }
         entry.modified = modified
         entry.inode = inode
+        if previous?.offset != entry.offset || previous?.modified != modified || previous?.inode != inode {
+            cacheChanged = true
+        }
         entries[url.path] = entry
         // Accept a complete final record without a newline, retaining its bytes
         // so a later append can still complete or extend the record correctly.
@@ -72,7 +87,26 @@ struct TranscriptTitleIndex {
         return result
     }
 
-    mutating func retain(paths: Set<String>) { entries = entries.filter { paths.contains($0.key) } }
+    mutating func retain(paths: Set<String>) {
+        let remaining = entries.filter { paths.contains($0.key) }
+        if remaining.count != entries.count { cacheChanged = true }
+        entries = remaining
+    }
+
+    mutating func saveIfNeeded() {
+        guard cacheChanged, let cacheURL else { return }
+        // Checkpoint complete JSONL records only. If Fine quits mid-record, rebuild that
+        // file on the next launch so a partial message never goes into the disk cache.
+        let complete = entries.filter { $0.value.partial.isEmpty && !$0.value.skippingLine }
+        do {
+            try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(),
+                                                   withIntermediateDirectories: true,
+                                                   attributes: [.posixPermissions: 0o700])
+            let data = try PropertyListEncoder().encode(complete)
+            try data.write(to: cacheURL, options: .atomic)
+            cacheChanged = false
+        } catch { /* The next refresh can retry. The in-memory index remains usable. */ }
+    }
 
     private func consume(_ chunk: Data, into entry: inout Entry) {
         var start = chunk.startIndex
