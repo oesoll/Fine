@@ -555,7 +555,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                   let leader = self.processGroupLeader else { return }
             self.refreshSessionMetadata(processIdentifier: leader)
         }
-        // sm 세션의 대화 id는 sm-session ls로 묻는다(한 번에 0.17초) — Codex가 대화를 바꿨는지는 15초마다 본다.
+        // Codex가 대화를 바꿨는지는 이 탭의 세션만 15초마다 조회한다.
         let interval: TimeInterval = smSessionName != nil && configuration.harness == .codex ? 15 : 2
         identityTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) {
             [weak self] timer in
@@ -593,7 +593,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             // sm 세션이면 에이전트가 이 탭의 프로세스 그룹 밖(holder 아래)에 있다. sm이 아는 대화 id를 쓴다.
             // OpenCode·omp는 셸 세션이라 sm이 대화 id를 모른다 — 그 둘은 아래의 저장소 기반 찾기를 그대로 쓴다.
             let heldSession = harness == .claude || harness == .codex
-                ? heldName.flatMap { name in SmSessionBridge.rows().first { $0.name == name }?.session } : nil
+                ? heldName.flatMap { SmSessionBridge.row(named: $0)?.session } : nil
             let activeCodexID = harness == .codex
                 ? (heldName != nil ? heldSession : CodexSessionResolver.sessionId(processIdentifier: processIdentifier))
                 : nil

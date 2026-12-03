@@ -77,6 +77,35 @@ final class SmSessionBridgeTests: XCTestCase {
         XCTAssertNotNil(opencode.env["FINE_OPENCODE"])
     }
 
+    func testNamedLookupWorksWithCurrentAndOlderSessionLayers() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cli = dir.appendingPathComponent("sm-session")
+        let log = dir.appendingPathComponent("calls")
+        let legacy = dir.appendingPathComponent("legacy")
+        try """
+        #!/bin/sh
+        echo "$*" >> '\(log.path)'
+        if [ "$3" = --name ] && [ -f '\(legacy.path)' ]; then
+            echo 'sm ls: error: unrecognized arguments: --name wanted' >&2
+            exit 2
+        fi
+        echo '{"sessions":[{"name":"other","session":"first"},{"name":"wanted","session":"second"}]}'
+        """.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        let previous = ProcessInfo.processInfo.environment["FINE_SM_SESSION"]
+        setenv("FINE_SM_SESSION", cli.path, 1)
+        defer {
+            if let previous { setenv("FINE_SM_SESSION", previous, 1) } else { unsetenv("FINE_SM_SESSION") }
+        }
+        XCTAssertEqual(SmSessionBridge.row(named: "wanted")?.session, "second")
+        try Data().write(to: legacy)
+        XCTAssertEqual(SmSessionBridge.row(named: "wanted")?.session, "second")
+        let calls = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(calls, ["ls --json --name wanted", "ls --json --name wanted", "ls --json"])
+    }
+
     /// 가려진 sm 탭에 치는 글은 세션 층으로 간다. 한 글자씩 넘겨서, "Enter"라는 글이 Enter 키가 되거나
     /// "--json"이 세션 층의 옵션으로 먹히지 않는다. Fine이 바꾼 키 바이트(\r, ESC [A)도 그대로 닿는다.
     func testInputReachesTheSessionLayerOneScalarAtATime() throws {

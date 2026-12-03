@@ -460,7 +460,7 @@ enum ControlCommands {
         DispatchQueue.global(qos: .userInitiated).async {
             var harness = requested ?? .claude
             if requested == nil, !name.contains("@") {
-                guard let row = SmSessionBridge.rows().first(where: { $0.name == name }) else {
+                guard let row = SmSessionBridge.row(named: name) else {
                     completion(.error("no sm session named \(name) on this Mac (sm ls)"))
                     return
                 }

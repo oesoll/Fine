@@ -235,13 +235,19 @@ enum SmSessionBridge {
         var session: String?
     }
 
-    /// `sm-session ls --json`의 행. 블로킹.
-    static func rows() -> [Row] {
-        guard let executable,
-              let result = try? invoke(executable, ["ls", "--json"], environment: ProcessInfo.processInfo.environment,
-                                       timeout: 10),
-              result.status == 0 else { return [] }
-        return parseRows(result.output)
+    /// Ask sm about this tab's session. Older session layers only support listing the full inventory.
+    static func row(named name: String) -> Row? {
+        guard let executable else { return nil }
+        let environment = ProcessInfo.processInfo.environment
+        guard var result = try? invoke(executable, ["ls", "--json", "--name", name],
+                                       environment: environment, timeout: 10) else { return nil }
+        if result.status == 2, result.error.contains("unrecognized arguments: --name") {
+            guard let legacy = try? invoke(executable, ["ls", "--json"], environment: environment,
+                                           timeout: 10) else { return nil }
+            result = legacy
+        }
+        guard result.status == 0 else { return nil }
+        return parseRows(result.output).first { $0.name == name }
     }
 
     static func parseRows(_ output: String) -> [Row] {
