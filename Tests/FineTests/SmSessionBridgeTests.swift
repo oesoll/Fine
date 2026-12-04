@@ -194,4 +194,34 @@ final class SmSessionBridgeTests: XCTestCase {
 
     }
 
+    /// 다른 기기의 세션(NAME@HOST)은 이 맥의 `sm-session ls`에 없어 대화 id를 끝내 못 찾는다. 그래도 물으면
+    /// 2초마다 ls를 띄우며 영영 돈다(12/01 @arch 탭 하나가 맥 발열을 보탰다) — 원격 탭은 ls를 부르지 않는다.
+    @MainActor
+    func testRemoteHeldTabNeverListsLocalSessions() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let command = directory.appendingPathComponent("sm-session")
+        let log = directory.appendingPathComponent("calls")
+        try "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '\(log.path)'\n".write(to: command, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: command.path)
+        let previous = ProcessInfo.processInfo.environment["FINE_SM_SESSION"]
+        setenv("FINE_SM_SESSION", command.path, 1)
+        defer {
+            if let previous { setenv("FINE_SM_SESSION", previous, 1) } else { unsetenv("FINE_SM_SESSION") }
+        }
+        let remote = TerminalSession(attaching: "astra@arch", harness: .claude)
+        let local = TerminalSession(attaching: "astra", harness: .claude)
+        remote.refreshSessionMetadata(processIdentifier: 0)
+        local.refreshSessionMetadata(processIdentifier: 0)
+        // 로컬 탭의 ls가 찍힐 때까지 기다리고, 원격 탭이 늦게 부를 틈을 조금 더 준다.
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline, ((try? String(contentsOf: log, encoding: .utf8)) ?? "").isEmpty {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let calls = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(calls, ["ls --json --name astra"])
+    }
+
 }

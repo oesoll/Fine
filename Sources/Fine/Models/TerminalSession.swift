@@ -555,6 +555,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                   let leader = self.processGroupLeader else { return }
             self.refreshSessionMetadata(processIdentifier: leader)
         }
+        // 다른 기기의 sm 세션(NAME@HOST)은 이 맥의 sm-session ls에 없어 대화 id가 끝내 안 잡힌다. 타이머를 걸면
+        // 2초마다 ls를 하나씩 띄우며 영영 돈다(12/01 @arch 탭 하나가 맥 발열을 보탰다). 원격 탭은 다시 묻지 않는다.
+        if smSessionName?.contains("@") == true { return }
         // Codex가 대화를 바꿨는지는 이 탭의 세션만 15초마다 조회한다.
         let interval: TimeInterval = smSessionName != nil && configuration.harness == .codex ? 15 : 2
         identityTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) {
@@ -592,7 +595,8 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             let resolvedID: String?
             // sm 세션이면 에이전트가 이 탭의 프로세스 그룹 밖(holder 아래)에 있다. sm이 아는 대화 id를 쓴다.
             // OpenCode·omp는 셸 세션이라 sm이 대화 id를 모른다 — 그 둘은 아래의 저장소 기반 찾기를 그대로 쓴다.
-            let heldSession = harness == .claude || harness == .codex
+            // 원격 세션(NAME@HOST)은 이 맥의 ls에 없다 — 묻지 않는다.
+            let heldSession = (harness == .claude || harness == .codex) && heldName?.contains("@") != true
                 ? heldName.flatMap { SmSessionBridge.row(named: $0)?.session } : nil
             let activeCodexID = harness == .codex
                 ? (heldName != nil ? heldSession : CodexSessionResolver.sessionId(processIdentifier: processIdentifier))

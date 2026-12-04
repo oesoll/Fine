@@ -300,6 +300,10 @@ enum SmSessionBridge {
         process.standardOutput = out
         process.standardError = err
         process.standardInput = FileHandle.nullDevice
+        // 끝남은 terminationHandler로 받는다. 다른 스레드에서 waitUntilExit로 기다리면 이미 끝난 프로세스를 놓치고
+        // 영영 돌아오지 않을 때가 있다 — 12/01 그런 스레드 57개가 GCD 풀(64)을 채워 제어 소켓(fine CLI)이 답을 못 했다.
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         try process.run()
         // 출력은 뒤에서 읽는다 — 파이프가 차서 멈추지 않게, 그리고 시간 제한이 읽기에 막히지 않게.
         var output = Data(), error = Data()
@@ -308,8 +312,6 @@ enum SmSessionBridge {
         DispatchQueue.global().async { output = out.fileHandleForReading.readDataToEndOfFile(); reads.leave() }
         reads.enter()
         DispatchQueue.global().async { error = err.fileHandleForReading.readDataToEndOfFile(); reads.leave() }
-        let exited = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async { process.waitUntilExit(); exited.signal() }
         if exited.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
             _ = exited.wait(timeout: .now() + 2)
