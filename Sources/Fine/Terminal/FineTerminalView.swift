@@ -71,10 +71,6 @@ final class FineTerminalView: NSView {
     func start(_ launch: GhosttyTerminalView.Launch, covered: Bool = false) -> GhosttyTerminalView {
         let size = bounds.width > 0 && bounds.height > 0 ? bounds.size : Self.lastBoundsSize
         let frames = Self.layout(size: size, cellHeight: Self.lastCellHeight, cropsFooterRow: cropsFooterRow)
-        var launch = launch
-        if harness == .claude || harness == .codex {
-            launch.environment["GHOSTTY_TERMINAL_AGENT_PROMPT"] = harness.rawValue
-        }
         let view = GhosttyTerminalView(launch: launch, theme: palette.ghosttyTheme, initialSize: frames.surface.size)
         view.onCellSize = { [weak self] size in
             Self.lastCellHeight = size.height
