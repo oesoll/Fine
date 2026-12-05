@@ -37,6 +37,7 @@ final class FineTerminalView: NSView {
     private var palette: TerminalPalette
     private let harness: QuickHarness
     private let cropsFooterRow: Bool
+    private var appearanceObservers: [NSObjectProtocol] = []
 
     /// 마지막으로 잰 이 뷰의 크기. 화면에 한 번도 붙지 않은 뒷탭도 이 크기로 띄워, 에이전트가 처음부터
     /// 보일 폭으로 그리게 한다(xterm 때는 80×24로 떴다가 탭을 열 때 늘었다).
@@ -60,6 +61,10 @@ final class FineTerminalView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("not supported") }
+
+    deinit {
+        appearanceObservers.forEach(NotificationCenter.default.removeObserver)
+    }
 
     override var isFlipped: Bool { true }
 
@@ -228,12 +233,14 @@ final class FineTerminalView: NSView {
     /// 터미널은 SwiftUI 밖이라 colorScheme 환경이 닿지 않는다.
     private func observeAppearance() {
         for name in [FineAppearance.didChange, HomeArtworkMode.didChange] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.apply(.current(self.harness))
+            appearanceObservers.append(
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.apply(.current(self.harness))
+                    }
                 }
-            }
+            )
         }
     }
 

@@ -336,6 +336,28 @@ final class QuickModelSelectionTests: XCTestCase {
         XCTAssertEqual(opus.harness, .claude)
         XCTAssertTrue(opus.supportedEfforts.contains(.high))
     }
+
+    func testClaudeModelCatalogSkipsNewerBadgesJSON() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("catalog-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let catalogURL = dir.appendingPathComponent("test-cc.json")
+        let badgesURL = dir.appendingPathComponent("test-cc.badges.json")
+        let catalogJSON = """
+        {"catalog":{"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main","thinking":{"type":"adaptive","effort_options":[{"id":"high"}]}}]}}}
+        """
+        let badgesJSON = """
+        {"badges":[{"id":"claude-opus-5-5","section":"main"}]}
+        """
+        try catalogJSON.write(to: catalogURL, atomically: true, encoding: .utf8)
+        Thread.sleep(forTimeInterval: 0.02)
+        try badgesJSON.write(to: badgesURL, atomically: true, encoding: .utf8)
+
+        let discovered = ClaudeModelCatalog.discover(in: dir)
+        XCTAssertEqual(discovered.map(\.id), ["claude-opus-5-5"])
+        XCTAssertEqual(discovered.first?.displayName, "Opus 5.5")
+    }
 }
 
 final class OmpModelDiscoveryTests: XCTestCase {

@@ -11,6 +11,9 @@ struct HarnessSessionMetadata: Equatable {
 struct HarnessSessionStore {
     let codexDatabase: URL
     let openCodeDatabase: URL
+    /// Antigravity CLI의 대화 요약 DB(제목·작업 폴더·시각). 본문은 대화마다 따로 있는 protobuf라 읽지 않는다.
+    var agyDatabase: URL = FinePaths.home
+        .appendingPathComponent(".gemini/antigravity-cli/conversation_summaries.db")
 
     static var local: Self {
         let home = FinePaths.home
@@ -34,6 +37,12 @@ struct HarnessSessionStore {
 
     func metadata(harness: QuickHarness, sessionID: String) -> HarnessSessionMetadata? {
         guard harness != .claude else { return nil }
+        if harness == .agy {
+            guard let row = read(agyDatabase, query: """
+                SELECT conversation_id AS id, title FROM conversation_summaries WHERE conversation_id = ?
+                """, arguments: [sessionID])?.first, let id = row["id"] else { return nil }
+            return HarnessSessionMetadata(id: id, title: Self.displayTitle(row["title"]))
+        }
         let database = harness == .codex ? codexDatabase : openCodeDatabase
         let query = harness == .codex
             ? "SELECT id, COALESCE(NULLIF(trim(name), ''), title) AS title FROM threads WHERE id = ?"
@@ -52,6 +61,8 @@ struct HarnessSessionStore {
         initialPrompt: String?
     ) -> String? {
         guard harness != .claude else { return nil }
+        // agy는 시각으로 짐작하지 않는다 — 탭의 프로세스가 연 대화 파일로 찾는다(AgySessionResolver).
+        if harness == .agy { return nil }
         let query: String
         var arguments: [String]
         if harness == .codex {
@@ -101,8 +112,34 @@ struct HarnessSessionStore {
             ORDER BY time_updated DESC, id DESC
             """, arguments: [workingDirectory], maximumRows: limit,
                             accepting: { Self.conversation($0, harness: .opencode) != nil }) ?? []
+        let agy = read(agyDatabase, query: """
+            SELECT conversation_id AS id, title,
+                   CAST(strftime('%s', last_modified_time) AS REAL) AS updated
+            FROM conversation_summaries
+            WHERE instr(workspace_uris, ?) > 0 AND parent_conversation_id = '' AND killed = 0
+            ORDER BY last_modified_time DESC
+            """, arguments: [Self.agyWorkspace(workingDirectory)], maximumRows: limit,
+                       accepting: { Self.conversation($0, harness: .agy) != nil }) ?? []
         return codex.compactMap { Self.conversation($0, harness: .codex) }
             + openCode.compactMap { Self.conversation($0, harness: .opencode) }
+            + agy.compactMap { Self.conversation($0, harness: .agy) }
+    }
+
+    /// 이 가운데 부모 대화가 있는 것(Orchestrator의 하위 에이전트).
+    func agyChildConversations(among ids: Set<String>) -> Set<String> {
+        guard !ids.isEmpty else { return [] }
+        let marks = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let rows = read(agyDatabase, query: """
+            SELECT lower(conversation_id) AS id FROM conversation_summaries
+            WHERE lower(conversation_id) IN (\(marks)) AND parent_conversation_id != ''
+            """, arguments: Array(ids)) ?? []
+        return Set(rows.compactMap { $0["id"] })
+    }
+
+    /// workspace_uris는 '["file:///Users/…/cld"]' 같은 JSON 배열이다. 따옴표까지 붙여
+    /// 하위 폴더(…/cld/x)가 같은 폴더로 잡히지 않게 한다.
+    static func agyWorkspace(_ workingDirectory: String) -> String {
+        "\"file://\(workingDirectory)\""
     }
 
     private static func conversation(_ row: [String: String], harness: QuickHarness) -> QuickConversation? {
@@ -119,7 +156,13 @@ struct HarnessSessionStore {
     func resolvingLatest(_ launch: QuickLaunch, harness: QuickHarness, workingDirectory: String) -> QuickLaunch {
         guard case .resumeLatest = launch, harness != .claude else { return launch }
         let rows: [[String: String]]?
-        if harness == .codex {
+        if harness == .agy {
+            rows = read(agyDatabase, query: """
+                SELECT conversation_id AS id FROM conversation_summaries
+                WHERE instr(workspace_uris, ?) > 0 AND parent_conversation_id = '' AND killed = 0
+                ORDER BY last_modified_time DESC LIMIT 1
+                """, arguments: [Self.agyWorkspace(workingDirectory)])
+        } else if harness == .codex {
             let base = "SELECT id FROM threads WHERE cwd = ? AND archived = 0 AND source = 'cli' "
             rows = read(codexDatabase, query: base + "ORDER BY recency_at_ms DESC, id DESC LIMIT 1", arguments: [workingDirectory])
                 ?? read(codexDatabase, query: base + "ORDER BY updated_at DESC, id DESC LIMIT 1", arguments: [workingDirectory])

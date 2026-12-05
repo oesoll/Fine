@@ -53,7 +53,7 @@ final class QuickConversationScanner: ObservableObject {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
             guard let self, AppResourcePolicy.hasVisibleWindows else { return }
-            self.refresh(recents: !self.windowsShowingRecents.isEmpty)
+            self.refresh(recents: !self.windowsShowingRecents.isEmpty, showLoading: false)
         }
         timer?.tolerance = 1
     }
@@ -82,19 +82,20 @@ final class QuickConversationScanner: ObservableObject {
     func loadNextPage() {
         guard hasMore, !isLoading else { return }
         requestedCount += Self.pageSize
-        rescan()
+        refresh(recents: true, showLoading: true)
     }
 
-    func rescan() { refresh(recents: true) }
+    func rescan() { refresh(recents: true, showLoading: true) }
 
-    private func refresh(recents: Bool) {
+    private func refresh(recents: Bool, showLoading: Bool = true) {
         guard recents || !trackedSessions.isEmpty else { return }
         guard !scanning else {
             pendingRecents = (pendingRecents ?? false) || recents
             return
         }
         scanning = true
-        if recents { isLoading = true }
+        let publishLoading = recents && (showLoading || conversations.isEmpty)
+        if publishLoading { isLoading = true }
         let limit = requestedCount
         let tracked = Set(trackedSessions.values)
         queue.async { [weak self] in
@@ -130,7 +131,7 @@ final class QuickConversationScanner: ObservableObject {
                 self.metadataBytesRead = bytes
                 if self.aiTitlesBySessionId != titles { self.aiTitlesBySessionId = titles }
                 self.scanning = false
-                if recents { self.isLoading = false }
+                if self.isLoading { self.isLoading = false }
                 if let next = self.pendingRecents {
                     self.pendingRecents = nil
                     self.refresh(recents: next)

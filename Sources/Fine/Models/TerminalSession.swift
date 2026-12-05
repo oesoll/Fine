@@ -558,22 +558,34 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         // 다른 기기의 sm 세션(NAME@HOST)은 이 맥의 sm-session ls에 없어 대화 id가 끝내 안 잡힌다. 타이머를 걸면
         // 2초마다 ls를 하나씩 띄우며 영영 돈다(12/01 @arch 탭 하나가 맥 발열을 보탰다). 원격 탭은 다시 묻지 않는다.
         if smSessionName?.contains("@") == true { return }
-        // Codex가 대화를 바꿨는지는 이 탭의 세션만 15초마다 조회한다.
-        let interval: TimeInterval = smSessionName != nil && configuration.harness == .codex ? 15 : 2
-        identityTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) {
+        var lastPoll = Date()
+        identityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) {
             [weak self] timer in
             guard let self, self.isRunning else {
                 timer.invalidate()
                 return
             }
-            if self.configuration.harness == .claude && self.sessionId != nil {
-                timer.invalidate()
-                self.identityTimer = nil
+            if self.sessionId != nil {
+                // Claude, agy, opencode, omp do not switch sessions automatically; stop polling once resolved.
+                if self.configuration.harness != .codex {
+                    timer.invalidate()
+                    self.identityTimer = nil
+                    return
+                }
+                guard AppResourcePolicy.hasVisibleWindows else { return }
+                let now = Date()
+                guard now.timeIntervalSince(lastPoll) >= 30 else { return }
+                lastPoll = now
+                self.refreshSessionMetadata(processIdentifier: self.processGroupLeader ?? 0)
                 return
             }
-            if self.sessionId == nil || AppResourcePolicy.hasVisibleWindows {
-                self.refreshSessionMetadata(processIdentifier: self.processGroupLeader ?? 0)
-            }
+            let age = Date().timeIntervalSince(self.identityStartedAt)
+            if age > 10 && !AppResourcePolicy.hasVisibleWindows { return }
+            let minGap: TimeInterval = age > 30 ? 15 : 2
+            let now = Date()
+            guard now.timeIntervalSince(lastPoll) >= minGap else { return }
+            lastPoll = now
+            self.refreshSessionMetadata(processIdentifier: self.processGroupLeader ?? 0)
         }
         identityTimer?.tolerance = 0.5
     }
@@ -601,10 +613,15 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             let activeCodexID = harness == .codex
                 ? (heldName != nil ? heldSession : CodexSessionResolver.sessionId(processIdentifier: processIdentifier))
                 : nil
+            let activeAgyID = harness == .agy
+                ? AgySessionResolver.conversationID(heldName: heldName, processIdentifier: processIdentifier)
+                : nil
             if heldName != nil, harness == .claude {
                 resolvedID = heldSession ?? knownID
             } else if let activeCodexID {
                 resolvedID = activeCodexID
+            } else if let activeAgyID {
+                resolvedID = activeAgyID
             } else if let knownID {
                 resolvedID = knownID
             } else {
@@ -620,6 +637,8 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                         workingDirectory: QuickSessionPolicy.workingDirectory,
                         initialPrompt: initialPrompt
                     )
+                case .agy:
+                    resolvedID = nil   // 위의 activeAgyID가 못 찾았으면 짐작하지 않는다
                 case .opencode:
                     resolvedID = store.newSessionID(
                         harness: harness, createdAfter: startedAt,
@@ -641,14 +660,15 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                 guard let self, self.metadataGeneration == generation else { return }
                 self.metadataRefreshInFlight = false
                 if let metadata {
-                    self.applyMetadata(metadata, confirmedCodexIdentity: activeCodexID)
+                    self.applyMetadata(metadata, confirmedCodexIdentity: activeCodexID ?? activeAgyID)
                 }
             }
         }
     }
 
     func applyMetadata(_ metadata: HarnessSessionMetadata, confirmedCodexIdentity: String? = nil) {
-        let confirmedSwitch = configuration.harness == .codex
+        // 프로세스가 지금 연 파일로 확인한 ID(Codex·agy)는 대화가 바뀌면 탭도 따라간다.
+        let confirmedSwitch = (configuration.harness == .codex || configuration.harness == .agy)
             && confirmedCodexIdentity == metadata.id
         guard sessionId == nil || sessionId == metadata.id || confirmedSwitch else { return }
         let identityChanged = sessionId != metadata.id
@@ -775,10 +795,12 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     /// 탭을 닫는다. 표면이 사라지면 이 자식과 대화할 수단이 영영 없어지므로, `force`와 상관없이 신호를
     /// 무시하는 자식(Claude Code)까지 유예 뒤 SIGKILL로 정리한다(`force`는 호출부 호환으로 남겨 둔다).
-    /// sm 세션이면 그 세션을 끝낸다 — Fine에서 탭을 닫으면 에이전트가 실제로 끝나야 한다.
-    func cleanup(force: Bool = false) {
+    /// sm 세션이면 개별 탭 닫기에서는 에이전트를 끝내지만, 창 전체 닫기(`detachSm: true`)에서는 떼기만 한다.
+    func cleanup(force: Bool = false, detachSm: Bool = false) {
         if let held = smSessionName {
-            SmSessionBridge.stop(held)
+            if !detachSm {
+                SmSessionBridge.stop(held)
+            }
             detachSurface()
             return
         }

@@ -14,7 +14,7 @@ fine — Fine을 터미널에서 조작한다
   fine window new                           새 창
   fine window focus|close <win>             창 앞으로/닫기
 
-  fine list [--harness H] [-n N]            최근 대화 (claude|codex|opencode)
+  fine list [--harness H] [-n N]            최근 대화 (claude|codex|opencode|agy)
   fine new [--harness H] [--model M] [--effort E] [--proxy] [--top] [prompt…]
                                             새 대화 (지정 안 한 값은 컴포저의 현재 기본값)
   fine resume <session-id> [--harness H]    대화 이어서 열기

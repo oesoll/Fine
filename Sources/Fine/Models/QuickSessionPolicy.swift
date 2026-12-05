@@ -17,6 +17,7 @@ enum QuickSessionPolicy {
         case .codex: return "Codex 세션"
         case .opencode: return "OpenCode 세션"
         case .omp: return "OMP 세션"
+        case .agy: return "Antigravity 세션"
         }
     }
 
@@ -70,6 +71,16 @@ enum QuickSessionPolicy {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "omp"
     }
 
+    /// Antigravity CLI. 설치기가 ~/.local/bin에 둔다.
+    static var agyExecutablePath: String {
+        let candidates = [
+            FinePaths.home.appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "agy"
+    }
+
     static var codexExecutablePath: String {
         let candidates = [
             "/opt/homebrew/bin/codex",
@@ -120,6 +131,8 @@ enum QuickSessionPolicy {
             return opencodeLaunchCommand(for: launch, configuration: configuration)
         case .omp:
             return ompLaunchCommand(for: launch, configuration: configuration)
+        case .agy:
+            return agyLaunchCommand(for: launch, configuration: configuration)
         }
     }
 
@@ -207,6 +220,29 @@ enum QuickSessionPolicy {
         return parts.joined(separator: " ")
     }
 
+    /// agy의 모델 ID는 깊이까지 품고 있어(gemini-4-neon-high) `--effort`를 따로 넘기지 않는다.
+    /// 첫 프롬프트는 `-i`(보내고 대화를 이어감)로 주고, `=`로 붙여 "-"로 시작하는 프롬프트가 플래그로 읽히지 않게 한다.
+    private static func agyLaunchCommand(
+        for launch: QuickLaunch,
+        configuration: QuickSessionConfiguration
+    ) -> String {
+        var parts = [#"exec "$FINE_AGY" --dangerously-skip-permissions"#]
+        if !configuration.isDefaultModel {
+            parts.append(#"--model "$FINE_MODEL""#)
+        }
+        switch launch {
+        case .blank:
+            break
+        case .initialPrompt:
+            parts.append(#"--prompt-interactive="$FINE_INITIAL_PROMPT""#)
+        case .resume:
+            parts.append(#"--conversation "$FINE_RESUME_SESSION_ID""#)
+        case .resumeLatest:
+            parts.append("--continue")
+        }
+        return parts.joined(separator: " ")
+    }
+
     private static func opencodeLaunchCommand(
         for launch: QuickLaunch,
         configuration: QuickSessionConfiguration
@@ -237,6 +273,7 @@ enum QuickSessionPolicy {
             "FINE_CODEX": codexExecutablePath.replacingOccurrences(of: "\0", with: ""),
             "FINE_OPENCODE": opencodeExecutablePath.replacingOccurrences(of: "\0", with: ""),
             "FINE_OMP": ompExecutablePath.replacingOccurrences(of: "\0", with: ""),
+            "FINE_AGY": agyExecutablePath.replacingOccurrences(of: "\0", with: ""),
             "FINE_MODEL": configuration.modelID.replacingOccurrences(of: "\0", with: ""),
             "FINE_EFFORT": configuration.effort.rawValue,
         ]

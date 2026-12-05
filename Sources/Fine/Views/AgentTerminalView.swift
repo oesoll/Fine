@@ -127,6 +127,7 @@ private struct SessionModelPickerView: View {
         case .codex: return "Codex 기본 설정으로 같은 대화를 다시 시작합니다."
         case .opencode: return "OpenCode 세션은 터미널처럼 /models 명령으로 전환합니다."
         case .omp: return "같은 대화를 선택한 모델로 다시 시작합니다. 나머지 역할 모델은 omp 설정을 따릅니다."
+        case .agy: return "같은 대화를 선택한 모델로 다시 시작합니다."
         }
     }
 
@@ -136,6 +137,7 @@ private struct SessionModelPickerView: View {
         case .codex: return "Codex가 세션 ID를 만들기 전에는 재시작할 수 없습니다"
         case .opencode: return "OpenCode 세션은 앱에서 재시작하지 않습니다"
         case .omp: return "omp가 세션 ID를 만들기 전에는 재시작할 수 없습니다"
+        case .agy: return "Antigravity가 대화 ID를 만들기 전에는 재시작할 수 없습니다 — 첫 메시지를 보낸 뒤에 됩니다"
         }
     }
 }
@@ -152,15 +154,16 @@ struct SessionTerminalWrapper: NSViewRepresentable {
     func makeNSView(context: Context) -> TerminalHostView {
         let host = TerminalHostView()
         host.terminal = session.getOrCreateTerminal()
-        host.attachIfNeeded()
+        _ = host.attachIfNeeded()
         return host
     }
 
     func updateNSView(_ host: TerminalHostView, context: Context) {
         host.terminal = session.getOrCreateTerminal()
-        host.attachIfNeeded()
-        // 포커스는 실제 화면에 있는 계층에서만
-        if host.window != nil {
+        let attached = host.attachIfNeeded()
+        // 포커스는 새로 붙은 실제 화면 계층에서만; 모델 피커나 인라인 이름 편집 중에는 뺏지 않는다.
+        if attached, host.window != nil, !session.isModelPickerPresented,
+           !(host.window?.firstResponder is NSTextView), !(host.window?.firstResponder is NSTextField) {
             session.focusTerminal()
         }
     }
@@ -170,9 +173,10 @@ struct SessionTerminalWrapper: NSViewRepresentable {
 final class TerminalHostView: NSView {
     weak var terminal: FineTerminalView?
 
-    func attachIfNeeded() {
-        guard let terminal, window != nil else { return }
-        guard terminal.superview !== self else { return }
+    @discardableResult
+    func attachIfNeeded() -> Bool {
+        guard let terminal, window != nil else { return false }
+        guard terminal.superview !== self else { return false }
         terminal.removeFromSuperview()
         terminal.translatesAutoresizingMaskIntoConstraints = false
         addSubview(terminal)
@@ -182,6 +186,7 @@ final class TerminalHostView: NSView {
             terminal.leadingAnchor.constraint(equalTo: leadingAnchor),
             terminal.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
+        return true
     }
 
     override func viewDidMoveToWindow() {

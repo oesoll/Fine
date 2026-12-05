@@ -68,6 +68,7 @@ enum FineDoctor {
         case .codex: QuickSessionPolicy.codexExecutablePath
         case .opencode: QuickSessionPolicy.opencodeExecutablePath
         case .omp: QuickSessionPolicy.ompExecutablePath
+        case .agy: QuickSessionPolicy.agyExecutablePath
         }
     }
 
@@ -77,6 +78,7 @@ enum FineDoctor {
         case .codex: "brew install codex"
         case .opencode: "curl -fsSL https://opencode.ai/install | bash"
         case .omp: "bun add -g @oh-my-pi/pi-coding-agent"
+        case .agy: "Antigravity CLI를 설치하세요 (agy가 ~/.local/bin에 놓입니다)"
         }
     }
 

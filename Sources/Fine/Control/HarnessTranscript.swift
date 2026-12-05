@@ -35,6 +35,10 @@ enum HarnessTranscript {
             guard let session = OmpSessionResolver.session(id: sessionID),
                   let data = try? Data(contentsOf: session.url) else { return nil }
             return Array(parseOmp(data).suffix(limit))
+        case .agy:
+            // 대화 본문은 conversations/<id>.db 안의 protobuf다. 형식을 확인하기 전에는
+            // 추측해서 엉뚱한 본문을 보이느니 "없음"으로 둔다. 화면은 `fine read`로 읽는다.
+            return nil
         }
     }
 

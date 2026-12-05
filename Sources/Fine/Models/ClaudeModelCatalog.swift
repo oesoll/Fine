@@ -15,23 +15,27 @@ enum ClaudeModelCatalog {
     }
 
     static func discover(in directory: URL = cacheDirectory) -> [QuickModelOption] {
-        guard let url = newestFile(in: directory),
-              let data = try? Data(contentsOf: url) else { return [] }
-        return parse(data)
+        for url in candidateFiles(in: directory) {
+            if let data = try? Data(contentsOf: url) {
+                let models = parse(data)
+                if !models.isEmpty { return models }
+            }
+        }
+        return []
     }
 
-    /// 캐시는 표면(surface)마다 한 파일이다. 가장 최근 것을 쓴다.
-    private static func newestFile(in directory: URL) -> URL? {
-        let keys: [URLResourceKey] = [.contentModificationDateKey]
+    /// 캐시는 표면(surface)마다 한 파일이다. `.badges.json`은 모델 메타데이터가 없으므로 빼고 최신 순으로 반환한다.
+    private static func candidateFiles(in directory: URL) -> [URL] {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
         guard let files = try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: keys
-        ) else { return nil }
+            at: directory, includingPropertiesForKeys: Array(keys)
+        ) else { return [] }
         return files
-            .filter { $0.pathExtension == "json" }
-            .max { left, right in
-                let leftDate = (try? left.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
-                let rightDate = (try? right.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
-                return leftDate < rightDate
+            .filter { $0.pathExtension == "json" && !$0.lastPathComponent.hasSuffix(".badges.json") }
+            .sorted { left, right in
+                let leftDate = (try? left.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
+                let rightDate = (try? right.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
+                return leftDate > rightDate
             }
     }
 

@@ -163,7 +163,8 @@ final class WindowBindingNSView: NSView {
                 queue: .main
             ) { [weak self] _ in
                 guard !AppTermination.isTerminating else { return }
-                self?.appState?.cleanupAllSessions()
+                // Closing a window detaches sm sessions (like Quit) rather than killing every tab's agent.
+                self?.appState?.cleanupAllSessions(detachSm: true)
             }
         )
     }

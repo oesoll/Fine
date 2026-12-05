@@ -408,11 +408,19 @@ enum ControlCommands {
                         guard let id = r.string("id"), !id.isEmpty else { throw fail("id required") }
                         try resume(id: id, harnessRaw: r.string("harness"), in: entry)
                     } else {
-                        let configuration = try ControlArguments.configuration(
+                        let rawConfiguration = try ControlArguments.configuration(
                             base: QuickComposerPreferences.load(),
                             harness: r.string("harness"), model: r.string("model"),
                             effort: r.string("effort"), proxy: r.bool("proxy")
                         )
+                        let configuration = rawConfiguration.isAutoModel
+                            ? QuickSessionConfiguration(
+                                harness: rawConfiguration.harness,
+                                modelID: QuickModelOption.defaultID,
+                                effort: rawConfiguration.effort,
+                                proxyEnabled: false
+                            )
+                            : rawConfiguration
                         // 부르는 탭이 같은 창에 있으면 그 아래로 묶는다.
                         let parent = r.string("parent").flatMap { UUID(uuidString: $0) }
                             .flatMap { id in entry.state.sessions.contains { $0.id == id } ? id : nil }

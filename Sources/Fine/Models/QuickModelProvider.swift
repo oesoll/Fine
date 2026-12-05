@@ -25,6 +25,7 @@ enum QuickModelProvider: String, CaseIterable, Identifiable {
     case nvidiaFree
     case opencode
     case omp
+    case agy
 
     var id: String { rawValue }
 
@@ -40,6 +41,7 @@ enum QuickModelProvider: String, CaseIterable, Identifiable {
         case .nvidiaFree: "NVIDIA"
         case .opencode: "OpenCode"
         case .omp: "OMP"
+        case .agy: "Antigravity"
         }
     }
 
@@ -56,6 +58,7 @@ extension QuickModelOption {
         if harness == .codex { return .codex }
         if harness == .opencode { return .opencode }
         if harness == .omp { return .omp }
+        if harness == .agy { return .agy }
         if isCodex { return .codex }
         if isKimi { return .kimi }
         if isGemini { return .gemini }

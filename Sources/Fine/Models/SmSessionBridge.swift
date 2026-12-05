@@ -23,13 +23,18 @@ enum SmSessionBridge {
 
     static var isAvailable: Bool { executable != nil }
 
+    private static var cachedSmCLI: String??
+
     /// SpaceManager 앱의 CLI(`sm reveal`). sm 쪽으로 옮길 때 그 세션을 sm 화면 앞으로 부른다.
     static var smCLI: String? {
         let env = ProcessInfo.processInfo.environment
         if let path = env["FINE_SM_CLI"] { return FileManager.default.isExecutableFile(atPath: path) ? path : nil }
+        if let cached = cachedSmCLI { return cached }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return [home + "/bin/sm", home + "/.local/bin/sm", "/opt/homebrew/bin/sm", "/usr/local/bin/sm"]
+        let found = [home + "/bin/sm", home + "/.local/bin/sm", "/opt/homebrew/bin/sm", "/usr/local/bin/sm"]
             .first { FileManager.default.isExecutableFile(atPath: $0) }
+        cachedSmCLI = .some(found)
+        return found
     }
 
     /// Fine이 만든 세션의 이름. 탭 UUID에서 와서 Fine을 다시 띄워도 같은 세션을 찾는다. peer 이름도 이것이고,
@@ -106,7 +111,7 @@ enum SmSessionBridge {
                 if case .initialPrompt(let prompt) = launch { args += ["--", prompt] }
             }
             return Spawn(name: name, kind: "codex", cwd: workingDirectory, env: env, args: args)
-        case .opencode, .omp:
+        case .opencode, .omp, .agy:
             // sm 세션 종류에 없는 엔진은 셸 세션에 Fine의 명령을 싣는다. -i: 제공자 키가 ~/.zshrc에 있다.
             let command = QuickSessionPolicy.launchCommand(for: launch, configuration: configuration)
             return Spawn(name: name, kind: "shell", cwd: workingDirectory, env: env, args: ["-i", "-c", command])
@@ -143,41 +148,293 @@ enum SmSessionBridge {
         return result.output
     }
 
-    /// 화면에 보이는 동안의 세션 상태(`sm-session state NAME --watch --json`). 바뀔 때와 20초마다 한 줄.
+    /// 화면에 보이는 동안의 세션 상태. 기기마다 `sm-session state - --watch --json` 하나를 공유해
+    /// 탭이 여럿이어도 Python 감시 프로세스가 하나만 돈다. 구버전 세션 층이면 탭별 감시로 떨어진다.
     final class StateWatch {
-        private let process = Process()
-        private var buffer = Data()
+        private let name: String
+        private let host: String
+        private let executable: String
+        private let onState: (String) -> Void
+        private let stateLock = NSLock()
+        private var subscriptionID: UUID?
+        private var fallbackProcess: Process?
+        private var stopped = false
 
         init?(name: String, onState: @escaping (String) -> Void) {
             guard let executable = SmSessionBridge.executable else { return nil }
+            let parts = name.split(separator: "@", maxSplits: 1).map(String.init)
+            self.name = parts.first ?? name
+            self.host = parts.count > 1 ? parts[1] : ""
+            self.executable = executable
+            self.onState = onState
+            subscriptionID = StateHub.shared(host: host, executable: executable).subscribe(
+                self.name,
+                onState: { [weak self] state in
+                    guard let self else { return }
+                    self.stateLock.lock()
+                    let isStopped = self.stopped
+                    self.stateLock.unlock()
+                    guard !isStopped else { return }
+                    self.onState(state)
+                },
+                onUnsupported: { [weak self] in
+                    guard let self else { return }
+                    self.stateLock.lock()
+                    let isStopped = self.stopped
+                    self.subscriptionID = nil
+                    self.stateLock.unlock()
+                    guard !isStopped else { return }
+                    self.startFallback(fullName: name)
+                }
+            )
+        }
+
+        private func startFallback(fullName: String) {
+            let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = ["state", name, "--watch", "--json"]
+            process.arguments = ["state", fullName, "--watch", "--json"]
             process.standardInput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             let pipe = Pipe()
             process.standardOutput = pipe
+            let buffer = LineBuffer()
             pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
                 let chunk = handle.availableData
-                guard let self else { return }
                 guard !chunk.isEmpty else { handle.readabilityHandler = nil; return }
-                self.buffer.append(chunk)
-                while let newline = self.buffer.firstIndex(of: UInt8(ascii: "\n")) {
-                    let line = String(decoding: self.buffer[self.buffer.startIndex..<newline], as: UTF8.self)
-                    self.buffer.removeSubrange(self.buffer.startIndex...newline)
-                    if let state = SmSessionBridge.parseState(line) {
-                        DispatchQueue.main.async { onState(state) }
-                    }
+                let states = buffer.lines(adding: chunk).compactMap { SmSessionBridge.parseState(String(decoding: $0, as: UTF8.self)) }
+                guard !states.isEmpty else { return }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.stateLock.lock()
+                    let isStopped = self.stopped
+                    self.stateLock.unlock()
+                    guard !isStopped else { return }
+                    states.forEach { self.onState($0) }
                 }
             }
-            do { try process.run() } catch { return nil }
+            do {
+                try process.run()
+                stateLock.lock()
+                let isStopped = stopped
+                if !isStopped { fallbackProcess = process }
+                stateLock.unlock()
+                if isStopped {
+                    (pipe.fileHandleForReading).readabilityHandler = nil
+                    process.terminate()
+                }
+            } catch {}
         }
 
         func stop() {
-            (process.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-            if process.isRunning { process.terminate() }
+            stateLock.lock()
+            stopped = true
+            let sub = subscriptionID
+            subscriptionID = nil
+            let proc = fallbackProcess
+            fallbackProcess = nil
+            stateLock.unlock()
+            if let sub {
+                StateHub.shared(host: host, executable: executable).unsubscribe(name, sub)
+            }
+            (proc?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+            if proc?.isRunning == true { proc?.terminate() }
         }
 
         deinit { stop() }
+    }
+
+    private final class StateHub: @unchecked Sendable {
+        private struct Subscriber {
+            let onState: (String) -> Void
+            let onUnsupported: () -> Void
+        }
+
+        private static let hubsLock = NSLock()
+        private static var hubs: [String: StateHub] = [:]
+
+        static func shared(host: String, executable: String) -> StateHub {
+            let key = executable + "\u{0}" + host
+            hubsLock.lock(); defer { hubsLock.unlock() }
+            if let hub = hubs[key] { return hub }
+            let hub = StateHub(host: host, executable: executable)
+            hubs[key] = hub
+            return hub
+        }
+
+        private let lock = NSLock()
+        private let host: String
+        private let executable: String
+        private var subscribers: [String: [UUID: Subscriber]] = [:]
+        private var last: [String: String] = [:]
+        private var process: Process?
+        private var input: FileHandle?
+        private var restart: DispatchWorkItem?
+        private var idleStop: DispatchWorkItem?
+        private var unsupported = false
+
+        private init(host: String, executable: String) {
+            self.host = host
+            self.executable = executable
+        }
+
+        func subscribe(_ name: String, onState: @escaping (String) -> Void, onUnsupported: @escaping () -> Void) -> UUID {
+            let id = UUID()
+            lock.lock()
+            if unsupported {
+                lock.unlock()
+                DispatchQueue.main.async { onUnsupported() }
+                return id
+            }
+            let first = subscribers[name]?.isEmpty ?? true
+            subscribers[name, default: [:]][id] = Subscriber(onState: onState, onUnsupported: onUnsupported)
+            idleStop?.cancel()
+            idleStop = nil
+            let cachedState = last[name]
+            let needsStart = process == nil
+            if needsStart {
+                startLocked()
+            } else if first {
+                sendLocked("+" + name)
+            }
+            lock.unlock()
+            if !needsStart && !first, let cachedState {
+                DispatchQueue.main.async { onState(cachedState) }
+            }
+            return id
+        }
+
+        func unsubscribe(_ name: String, _ id: UUID) {
+            lock.lock()
+            guard subscribers[name]?.removeValue(forKey: id) != nil else { lock.unlock(); return }
+            guard subscribers[name]?.isEmpty ?? true else { lock.unlock(); return }
+            subscribers[name] = nil
+            last[name] = nil
+            sendLocked("-" + name)
+            if subscribers.isEmpty { scheduleIdleStopLocked() }
+            lock.unlock()
+        }
+
+        private func startLocked() {
+            restart?.cancel()
+            restart = nil
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = ["state", "-", "--watch", "--json"] + (host.isEmpty ? [] : ["--host", host])
+            process.environment = ProcessInfo.processInfo.environment
+            let output = Pipe(), input = Pipe()
+            process.standardOutput = output
+            process.standardInput = input
+            process.standardError = FileHandle.nullDevice
+            let lineBuffer = LineBuffer()
+            let stateLock = NSLock()
+            var heardAny = false
+            let started = Date()
+            output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let chunk = handle.availableData
+                guard !chunk.isEmpty else { handle.readabilityHandler = nil; return }
+                let rows = lineBuffer.lines(adding: chunk).compactMap { line -> (String, String)? in
+                    guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                          let name = obj["name"] as? String, let state = obj["state"] as? String else { return nil }
+                    return (name, state)
+                }
+                guard !rows.isEmpty else { return }
+                stateLock.lock(); heardAny = true; stateLock.unlock()
+                DispatchQueue.main.async {
+                    rows.forEach { self?.deliver(name: $0.0, state: $0.1) }
+                }
+            }
+            process.terminationHandler = { [weak self] ended in
+                let status = ended.terminationStatus
+                stateLock.lock(); let heard = heardAny; stateLock.unlock()
+                guard let self else { return }
+                self.lock.lock()
+                guard self.process === process else { self.lock.unlock(); return }
+                (process.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+                self.process = nil
+                self.input = nil
+                guard !self.subscribers.isEmpty else { self.lock.unlock(); return }
+                if !heard && status != 0 && Date().timeIntervalSince(started) < 5 {
+                    self.unsupported = true
+                    let all = self.subscribers.values.flatMap(\.values)
+                    self.subscribers.removeAll()
+                    self.lock.unlock()
+                    DispatchQueue.main.async { all.forEach { $0.onUnsupported() } }
+                    return
+                }
+                let delay: TimeInterval = heard ? 0.5 : 3
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    if !self.subscribers.isEmpty, self.process == nil { self.startLocked() }
+                    self.lock.unlock()
+                }
+                self.restart = work
+                self.lock.unlock()
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+            do {
+                try process.run()
+                self.process = process
+                self.input = input.fileHandleForWriting
+                subscribers.keys.sorted().forEach { sendLocked("+" + $0) }
+            } catch {
+                unsupported = true
+                let all = subscribers.values.flatMap(\.values)
+                subscribers.removeAll()
+                DispatchQueue.main.async { all.forEach { $0.onUnsupported() } }
+            }
+        }
+
+        private func deliver(name: String, state: String) {
+            lock.lock()
+            last[name] = state
+            let handlers = subscribers[name]?.values.map(\.onState) ?? []
+            lock.unlock()
+            handlers.forEach { $0(state) }
+        }
+
+        private func sendLocked(_ line: String) {
+            guard let input, let data = (line + "\n").data(using: .utf8) else { return }
+            try? input.write(contentsOf: data)
+        }
+
+        private func scheduleIdleStopLocked() {
+            idleStop?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                if self.subscribers.isEmpty { self.stopLocked() }
+                self.lock.unlock()
+            }
+            idleStop = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
+        }
+
+        private func stopLocked() {
+            restart?.cancel(); restart = nil
+            idleStop?.cancel(); idleStop = nil
+            (process?.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+            try? input?.close()
+            input = nil
+            if process?.isRunning == true { process?.terminate() }
+            process = nil
+        }
+    }
+
+    private final class LineBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer = Data()
+
+        func lines(adding chunk: Data) -> [Data] {
+            lock.lock(); defer { lock.unlock() }
+            buffer.append(chunk)
+            var out: [Data] = []
+            while let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                out.append(Data(buffer[buffer.startIndex..<newline]))
+                buffer.removeSubrange(buffer.startIndex...newline)
+            }
+            return out
+        }
     }
 
     /// 보이지 않는 탭의 화면 글(`fine read`) — 그 탭은 붙어 있지 않다.
@@ -189,23 +446,25 @@ enum SmSessionBridge {
         return result.output
     }
 
-    /// 세션의 입력에 바이트를 넣는다(`fine send`·`fine keys`). 가려진 sm 탭은 붙어 있지 않아 Fine의 표면에 쓸 곳이
-    /// 없으므로 세션 층(`sm-session keys`)으로 보낸다. 블로킹 — 세션 층이 친 뒤 화면을 잠깐 기다린다.
-    ///
-    /// `sm-session keys`는 인자마다 키 이름(Enter, Esc, C-c …)이면 키로, 아니면 글로 친다. 그래서 유니코드 스칼라
-    /// 하나씩 넘긴다: 키 이름은 모두 두 글자 이상이라 한 글자는 언제나 글 그대로 들어간다("Enter"라는 글이 Enter가
-    /// 되지 않는다). Fine이 이미 바이트로 바꾼 키(\r, ESC [A …)도 같은 길로 간다.
+    /// 세션의 입력에 바이트를 넣는다(`fine send`·`fine keys`). 한 번의 `sm-session input` 호출로
+    /// 전체 바이트를 보내며, `input`을 모르는 구버전 세션 층일 때만 기존 `keys` 경로로 떨어진다.
     static func input(_ name: String, _ data: Data, executable: String) throws {
         guard !data.isEmpty else { return }
-        guard let text = String(data: data, encoding: .utf8), !text.unicodeScalars.contains("\0") else {
-            throw Failure(description: "입력이 UTF-8 글이 아니다(NUL은 세션 층으로 보낼 수 없다)")
+        let env = ProcessInfo.processInfo.environment
+        let result = try invoke(executable, ["input", name], environment: env, stdin: data, timeout: 15)
+        if result.status == 0 { return }
+        if result.error.contains("no command input") {
+            guard let text = String(data: data, encoding: .utf8), !text.unicodeScalars.contains("\0") else {
+                throw Failure(description: "입력이 UTF-8 글이 아니다(NUL은 세션 층으로 보낼 수 없다)")
+            }
+            let pieces = text.unicodeScalars.map { String($0) }
+            let fallback = try invoke(executable, ["keys", name] + pieces, environment: env, timeout: 15)
+            guard fallback.status == 0 else {
+                throw Failure(description: fallback.error.isEmpty ? "sm-session keys 실패" : fallback.error)
+            }
+            return
         }
-        let pieces = text.unicodeScalars.map { String($0) }
-        let result = try invoke(executable, ["keys", name] + pieces,
-                                environment: ProcessInfo.processInfo.environment, timeout: 15)
-        guard result.status == 0 else {
-            throw Failure(description: result.error.isEmpty ? "sm-session keys 실패" : result.error)
-        }
+        throw Failure(description: result.error.isEmpty ? "sm-session input 실패" : result.error)
     }
 
     struct Failure: Error, CustomStringConvertible {
@@ -291,7 +550,7 @@ enum SmSessionBridge {
     }
 
     private static func invoke(_ executable: String, _ arguments: [String], environment: [String: String],
-                               timeout: TimeInterval) throws -> (status: Int32, output: String, error: String) {
+                               stdin inputData: Data? = nil, timeout: TimeInterval) throws -> (status: Int32, output: String, error: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -299,12 +558,20 @@ enum SmSessionBridge {
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
-        process.standardInput = FileHandle.nullDevice
+        let inputPipe = inputData.map { _ in Pipe() }
+        process.standardInput = inputPipe ?? FileHandle.nullDevice
         // 끝남은 terminationHandler로 받는다. 다른 스레드에서 waitUntilExit로 기다리면 이미 끝난 프로세스를 놓치고
         // 영영 돌아오지 않을 때가 있다 — 12/01 그런 스레드 57개가 GCD 풀(64)을 채워 제어 소켓(fine CLI)이 답을 못 했다.
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
         try process.run()
+        if let inputData, let inputPipe {
+            let writer = inputPipe.fileHandleForWriting
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? writer.write(contentsOf: inputData)
+                try? writer.close()
+            }
+        }
         // 출력은 뒤에서 읽는다 — 파이프가 차서 멈추지 않게, 그리고 시간 제한이 읽기에 막히지 않게.
         var output = Data(), error = Data()
         let reads = DispatchGroup()

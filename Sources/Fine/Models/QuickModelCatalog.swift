@@ -8,6 +8,7 @@ enum QuickHarness: String, CaseIterable, Identifiable, Codable, Sendable {
     case codex
     case opencode
     case omp
+    case agy
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum QuickHarness: String, CaseIterable, Identifiable, Codable, Sendable {
         case .codex: return "Codex"
         case .opencode: return "OpenCode"
         case .omp: return "OMP"
+        case .agy: return "Antigravity"
         }
     }
 }
@@ -212,6 +214,9 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
         if harness == .opencode {
             return isDefaultModel ? "OpenCode · 기본" : "OpenCode · \(modelID)"
         }
+        if harness == .agy {
+            return isDefaultModel ? "Antigravity · 기본" : "Antigravity · \(modelID)"
+        }
         if isDefaultModel {
             return "Claude · 기본 (터미널과 동일)"
         }
@@ -376,6 +381,21 @@ final class QuickModelCatalog: ObservableObject {
             refreshOmp()
         case .opencode:
             refreshOpenCode()
+        case .agy:
+            refreshAgy()
+        }
+    }
+
+    private func refreshAgy() {
+        models = [.defaultOption(for: .agy)]
+        routerAvailable = false
+        refreshTask = Task { [weak self] in
+            let discovered = await Task.detached(priority: .utility) {
+                AgyModelDiscovery.discover()
+            }.value
+            guard !Task.isCancelled else { return }
+            self?.models = [.defaultOption(for: .agy)] + discovered
+            self?.isLoading = false
         }
     }
 
@@ -616,7 +636,61 @@ enum OpenCodeModelDiscovery {
     }
 }
 
+/// `agy models`가 내놓는 "id<TAB>표시 이름" 표. 깊이는 모델 ID에 박혀 있다
+/// (gemini-4-neon-high, claude-opus-5-5-medium …) — 그래서 effort 축을 따로 두지 않는다.
+/// 같은 모델의 깊이 단계가 목록에 그대로 늘어선다.
+enum AgyModelDiscovery {
+    static func discover(timeout: TimeInterval = 20) -> [QuickModelOption] {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: QuickSessionPolicy.agyExecutablePath)
+        process.arguments = ["models"]
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return []
+        }
+        let watchdog = DispatchWorkItem { [process] in
+            if process.isRunning { process.terminate() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        watchdog.cancel()
+        guard process.terminationStatus == 0,
+              let output = String(data: data, encoding: .utf8) else { return [] }
+        return parse(output)
+    }
+
+    static func parse(_ output: String) -> [QuickModelOption] {
+        var seen: Set<String> = []
+        return output.split(whereSeparator: \.isNewline).compactMap { line in
+            let columns = line.split(separator: "\t", maxSplits: 1).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            guard columns.count == 2, !columns[0].isEmpty, !columns[1].isEmpty,
+                  !columns[0].contains(" "),
+                  seen.insert(columns[0]).inserted else { return nil }
+            return QuickModelOption(
+                id: columns[0], displayName: columns[1], supportedEfforts: [], harness: .agy
+            )
+        }
+    }
+}
+
 enum ClaudeCLIModelDiscovery {
+    private struct BinaryCacheKey: Equatable {
+        let path: String
+        let mtime: Date?
+        let size: UInt64
+    }
+    private static let maxBinaryScanBytes: UInt64 = 50 * 1024 * 1024
+    private static let cacheLock = NSLock()
+    private static var lastBinaryResult: (key: BinaryCacheKey, models: [QuickModelOption])?
+
     /// 카탈로그 캐시가 있으면 그것이 정답이다. 없을 때만 예전 방식으로 떨어진다 —
     /// 캐시를 쓰지 않던 CLI가 아직 남아 있을 수 있다.
     static func discover() -> [QuickModelOption] {
@@ -635,6 +709,21 @@ enum ClaudeCLIModelDiscovery {
         guard FileManager.default.isReadableFile(atPath: executable),
               FileManager.default.isExecutableFile(atPath: stringsPath) else { return [] }
 
+        let attrs = try? FileManager.default.attributesOfItem(atPath: executable)
+        let fileSize = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+        guard fileSize > 0, fileSize <= maxBinaryScanBytes else { return [] }
+        let cacheKey = BinaryCacheKey(
+            path: executable,
+            mtime: attrs?[.modificationDate] as? Date,
+            size: fileSize
+        )
+        cacheLock.lock()
+        if let cached = lastBinaryResult, cached.key == cacheKey {
+            cacheLock.unlock()
+            return cached.models
+        }
+        cacheLock.unlock()
+
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: stringsPath)
@@ -647,7 +736,11 @@ enum ClaudeCLIModelDiscovery {
             process.waitUntilExit()
             guard process.terminationStatus == 0,
                   let output = String(data: data, encoding: .utf8) else { return [] }
-            return parseStringTable(output)
+            let models = parseStringTable(output)
+            cacheLock.lock()
+            lastBinaryResult = (cacheKey, models)
+            cacheLock.unlock()
+            return models
         } catch {
             return []
         }

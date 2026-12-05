@@ -356,7 +356,7 @@ final class AppState: ObservableObject {
     /// 이 경로가 없으면 대화를 하나씩 닫았을 때만 자식이 정리되고, 창을 통째로
     /// 닫으면 deinit의 SIGHUP만 받은 자식들이 그대로 살아남는다.
     /// synchronous는 앱 종료 경로 — 비동기 승격을 기다릴 수 없을 때 쓴다.
-    func cleanupAllSessions(synchronous: Bool = false) {
+    func cleanupAllSessions(synchronous: Bool = false, detachSm: Bool = false) {
         let closing = sessions
         sessions.removeAll()
         selectedSession = nil
@@ -364,7 +364,7 @@ final class AppState: ObservableObject {
             if synchronous {
                 session.cleanupForTermination()
             } else {
-                session.cleanup(force: true)
+                session.cleanup(force: true, detachSm: detachSm)
             }
         }
     }
