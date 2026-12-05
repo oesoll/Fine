@@ -2,6 +2,28 @@ import XCTest
 @testable import Fine
 
 final class WindowStateStorageTests: XCTestCase {
+    func testRevisitingSelectionsDoesNotRestoreOldTabMetadata() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("window-states.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let storage = WindowStateStorage(stateFile: file)
+        let first = QuickSessionSnapshot(id: UUID(), name: "First", configuration: .default)
+        let second = QuickSessionSnapshot(id: UUID(), name: "Second", configuration: .default)
+        var state = WindowState(id: UUID(), sessions: [first, second], selectedSessionID: first.id)
+        storage.update(state)
+        state.selectedSessionID = second.id
+        storage.update(state)
+
+        state.sessions?[0].name = "Renamed"
+        storage.update(state)
+        state.selectedSessionID = first.id
+        storage.update(state)
+
+        let restored = try XCTUnwrap(WindowStateStorage(stateFile: file).claim(id: state.id))
+        XCTAssertEqual(restored.selectedSessionID, first.id)
+        XCTAssertEqual(restored.sessions?.first?.name, "Renamed")
+    }
+
     func testRoundtripIncludesFrameAndPresentationFlags() throws {
         let sessionID = UUID()
         let state = WindowState(

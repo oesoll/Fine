@@ -43,6 +43,8 @@ final class WindowStateStorage {
     private let stateFile: URL
     private(set) var states: [WindowState]
     private var claimedIDs: Set<UUID> = []
+    // Keep the two most recent checkpoints for back-and-forth tab navigation.
+    private var encodedCheckpoints: [(states: [WindowState], data: Data)] = []
 
     init(
         fileManager: FileManager = .default,
@@ -100,9 +102,17 @@ final class WindowStateStorage {
     }
 
     private func save() {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(states) else { return }
-        try? data.write(to: stateFile, options: .atomic)
+        let checkpoint: (states: [WindowState], data: Data)
+        if let index = encodedCheckpoints.firstIndex(where: { $0.states == states }) {
+            checkpoint = encodedCheckpoints.remove(at: index)
+        } else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            guard let data = try? encoder.encode(states) else { return }
+            checkpoint = (states, data)
+        }
+        encodedCheckpoints.append(checkpoint)
+        if encodedCheckpoints.count > 2 { encodedCheckpoints.removeFirst() }
+        try? checkpoint.data.write(to: stateFile, options: .atomic)
     }
 }
