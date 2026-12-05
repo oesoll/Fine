@@ -23,18 +23,15 @@ enum HarnessTranscript {
         switch harness {
         case .claude:
             let file = claudeDirectory.appendingPathComponent("\(sessionID).jsonl")
-            guard let data = try? Data(contentsOf: file) else { return nil }
-            return Array(parseClaude(data).suffix(limit))
+            return recentMessages(in: file, limit: limit, using: claudeMessage)
         case .codex:
-            guard let file = codexRollout(sessionID: sessionID, in: codexSessionsDirectory),
-                  let data = try? Data(contentsOf: file) else { return nil }
-            return Array(parseCodex(data).suffix(limit))
+            guard let file = codexRollout(sessionID: sessionID, in: codexSessionsDirectory) else { return nil }
+            return recentMessages(in: file, limit: limit, using: codexMessage)
         case .opencode:
             return store.openCodeMessages(sessionID: sessionID, limit: limit)
         case .omp:
-            guard let session = OmpSessionResolver.session(id: sessionID),
-                  let data = try? Data(contentsOf: session.url) else { return nil }
-            return Array(parseOmp(data).suffix(limit))
+            guard let session = OmpSessionResolver.session(id: sessionID) else { return nil }
+            return recentMessages(in: session.url, limit: limit, using: ompMessage)
         case .agy:
             // 대화 본문은 conversations/<id>.db 안의 protobuf다. 형식을 확인하기 전에는
             // 추측해서 엉뚱한 본문을 보이느니 "없음"으로 둔다. 화면은 `fine read`로 읽는다.
@@ -42,63 +39,61 @@ enum HarnessTranscript {
         }
     }
 
-    /// Claude transcript: type user/assistant, message.content는 문자열 또는 블록 배열.
-    /// 도구 결과·명령 메타(<command-…>)·인터럽트 마커는 대화가 아니므로 뺀다.
+    static func parseOmp(_ data: Data) -> [Message] { parse(data, using: ompMessage) }
+    static func parseClaude(_ data: Data) -> [Message] { parse(data, using: claudeMessage) }
+    static func parseCodex(_ data: Data) -> [Message] { parse(data, using: codexMessage) }
+
     /// omp의 한 줄은 `{type, message: {role, content: [...]}}`이다.
     /// `thinking` 블록은 화면에 내보내지 않는다 — 대화가 아니라 과정이다.
-    static func parseOmp(_ data: Data) -> [Message] {
-        lines(data).compactMap { obj in
-            guard obj["type"] as? String == "message",
-                  let message = obj["message"] as? [String: Any],
-                  let role = message["role"] as? String,
-                  role == "user" || role == "assistant",
-                  let blocks = message["content"] as? [[String: Any]] else { return nil }
-            let text = blocks
-                .compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
-                .joined(separator: "\n")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            return Message(
-                role: role, text: text,
-                timestamp: OmpSessionResolver.date(obj["timestamp"])
-                    ?? OmpSessionResolver.date(message["timestamp"])
-            )
-        }
+    private static func ompMessage(_ obj: [String: Any]) -> Message? {
+        guard obj["type"] as? String == "message",
+              let message = obj["message"] as? [String: Any],
+              let role = message["role"] as? String,
+              role == "user" || role == "assistant",
+              let blocks = message["content"] as? [[String: Any]] else { return nil }
+        let text = blocks
+            .compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return Message(
+            role: role, text: text,
+            timestamp: OmpSessionResolver.date(obj["timestamp"])
+                ?? OmpSessionResolver.date(message["timestamp"])
+        )
     }
 
-    static func parseClaude(_ data: Data) -> [Message] {
-        lines(data).compactMap { obj in
-            guard let type = obj["type"] as? String, type == "user" || type == "assistant",
-                  let message = obj["message"] as? [String: Any] else { return nil }
-            let text: String
-            if let content = message["content"] as? String {
-                text = content
-            } else if let blocks = message["content"] as? [[String: Any]] {
-                text = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n")
-            } else {
-                return nil
-            }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !trimmed.hasPrefix("<"), !trimmed.hasPrefix("[Request interrupted") else { return nil }
-            return Message(role: type, text: trimmed, timestamp: (obj["timestamp"] as? String).flatMap(parseDate))
+    /// Claude transcript: type user/assistant, message.content는 문자열 또는 블록 배열.
+    /// 도구 결과·명령 메타(<command-…>)·인터럽트 마커는 대화가 아니므로 뺀다.
+    private static func claudeMessage(_ obj: [String: Any]) -> Message? {
+        guard let type = obj["type"] as? String, type == "user" || type == "assistant",
+              let message = obj["message"] as? [String: Any] else { return nil }
+        let text: String
+        if let content = message["content"] as? String {
+            text = content
+        } else if let blocks = message["content"] as? [[String: Any]] {
+            text = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: "\n")
+        } else {
+            return nil
         }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("<"), !trimmed.hasPrefix("[Request interrupted") else { return nil }
+        return Message(role: type, text: trimmed, timestamp: (obj["timestamp"] as? String).flatMap(parseDate))
     }
 
     /// Codex rollout: event_msg의 user_message / agent_message.
-    static func parseCodex(_ data: Data) -> [Message] {
-        lines(data).compactMap { obj in
-            guard let payload = obj["payload"] as? [String: Any], let type = payload["type"] as? String else { return nil }
-            let role: String
-            switch type {
-            case "user_message": role = "user"
-            case "agent_message": role = "assistant"
-            default: return nil
-            }
-            guard let text = payload["message"] as? String else { return nil }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return Message(role: role, text: trimmed, timestamp: (obj["timestamp"] as? String).flatMap(parseDate))
+    private static func codexMessage(_ obj: [String: Any]) -> Message? {
+        guard let payload = obj["payload"] as? [String: Any], let type = payload["type"] as? String else { return nil }
+        let role: String
+        switch type {
+        case "user_message": role = "user"
+        case "agent_message": role = "assistant"
+        default: return nil
         }
+        guard let text = payload["message"] as? String else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return Message(role: role, text: trimmed, timestamp: (obj["timestamp"] as? String).flatMap(parseDate))
     }
 
     /// `~/.codex/sessions/YYYY/MM/DD/rollout-<시각>-<id>.jsonl`. 날짜를 모르니 파일명 꼬리로 찾는다.
@@ -113,8 +108,62 @@ enum HarnessTranscript {
         return nil
     }
 
-    private static func lines(_ data: Data) -> [[String: Any]] {
-        data.split(separator: 10).compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+    private typealias MessageParser = ([String: Any]) -> Message?
+
+    private static func message(from line: Data, using parser: MessageParser) -> Message? {
+        guard !line.isEmpty,
+              let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+        return parser(object)
+    }
+
+    private static func parse(_ data: Data, using parser: MessageParser) -> [Message] {
+        data.split(separator: 10).compactMap { message(from: Data($0), using: parser) }
+    }
+
+    private static func recentMessages(in file: URL, limit: Int, using parser: MessageParser) -> [Message]? {
+        if let result = try? readTail(of: file, limit: limit, using: parser) { return result }
+        // Let the original read handle empty, unseekable, or concurrently truncated files.
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return Array(parse(data, using: parser).suffix(limit))
+    }
+
+    private static func readTail(of file: URL, limit: Int, using parser: MessageParser) throws -> [Message]? {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var offset = try handle.seekToEnd()
+        guard offset > 0 else { return nil }
+        var newestFirst: [Message] = []
+        // The first piece may start mid-record. Keep its fragments newest-first and
+        // join them once the preceding LF (or start of file) is found.
+        var pending: [Data] = []
+        while offset > 0 {
+            let count = Int(min(offset, 65_536))
+            offset -= UInt64(count)
+            try handle.seek(toOffset: offset)
+            // Release temporary Foundation JSON objects even if we have to scan to the start.
+            let reachedLimit = try autoreleasepool { () -> Bool? in
+                guard let chunk = try handle.read(upToCount: count), chunk.count == count else { return nil }
+                let pieces = chunk.split(separator: 10, omittingEmptySubsequences: false)
+                if pieces.count == 1 && offset > 0 {
+                    pending.append(chunk)
+                    return false
+                }
+                for piece in pieces.dropFirst(offset == 0 ? 0 : 1).reversed() {
+                    var line = Data(piece)
+                    for fragment in pending.reversed() { line.append(fragment) }
+                    pending.removeAll(keepingCapacity: true)
+                    if let message = message(from: line, using: parser) {
+                        newestFirst.append(message)
+                        if newestFirst.count == limit { return true }
+                    }
+                }
+                if offset > 0, let first = pieces.first, !first.isEmpty { pending.append(first) }
+                return false
+            }
+            guard let reachedLimit else { return nil }
+            if reachedLimit { break }
+        }
+        return Array(newestFirst.reversed())
     }
 
     private static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)

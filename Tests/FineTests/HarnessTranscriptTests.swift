@@ -1,6 +1,32 @@
 import XCTest
 import SQLite3
+import Testing
 @testable import Fine
+
+@Test(arguments: [false, true])
+func transcriptTailKeepsLastAcceptedMessagesAcrossChunks(trailingNewline: Bool) throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("fine-tail-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let longText = "start " + String(repeating: "한글💬", count: 15_000) + " end"
+    let jsonl = [
+        #"{"type":"user","message":{"content":"older"}}"#,
+        #"{"type":"assistant","message":{"content":"\#(longText)"}}"#,
+        #"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit"}]}}"#,
+        "",
+        "{incomplete json",
+        #"{"type":"user","timestamp":"1970-01-01T00:00:01Z","message":{"content":"  latest  "}}"#,
+    ].joined(separator: "\r\n") + (trailingNewline ? "\r\n" : "")
+    try Data(jsonl.utf8).write(to: root.appendingPathComponent("session.jsonl"))
+
+    let messages = HarnessTranscript.messages(harness: .claude, sessionID: "session", limit: 2,
+                                               claudeDirectory: root)
+
+    #expect(messages == [
+        .init(role: "assistant", text: longText, timestamp: nil),
+        .init(role: "user", text: "latest", timestamp: Date(timeIntervalSince1970: 1)),
+    ])
+}
 
 final class HarnessTranscriptTests: XCTestCase {
     func testClaudeTranscriptKeepsConversationTextOnly() {
