@@ -266,7 +266,8 @@ enum QuickSessionPolicy {
 
     static func environment(
         for launch: QuickLaunch,
-        configuration: QuickSessionConfiguration = .default
+        configuration: QuickSessionConfiguration = .default,
+        codexAccount: FineCodexAccount = .current
     ) -> [String: String] {
         var environment = [
             "FINE_CCV": ccvExecutablePath.replacingOccurrences(of: "\0", with: ""),
@@ -279,6 +280,9 @@ enum QuickSessionPolicy {
         ]
         if configuration.harness == .claude {
             environment["CCV_PROXY"] = configuration.usesProxy ? "1" : "0"
+        }
+        if configuration.harness == .codex {
+            environment.merge(codexAccount.environment(for: launch)) { _, account in account }
         }
         switch launch {
         case .blank:

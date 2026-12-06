@@ -176,6 +176,12 @@ struct HarnessSessionStore {
         return .resume(sessionId: id)
     }
 
+    /// 그 Codex 대화를 만든 ChatGPT 워크스페이스(threads.creator_account_id). 옛 DB와 옛 대화에는 없다.
+    func codexCreatorAccount(sessionID: String) -> String? {
+        read(codexDatabase, query: "SELECT creator_account_id AS account FROM threads WHERE id = ?",
+             arguments: [sessionID])?.first?["account"]
+    }
+
     static func displayTitle(_ title: String?) -> String? {
         guard let title else { return nil }
         let value = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
