@@ -14,6 +14,7 @@ struct HomeChipRow<Content: View>: View {
 struct HomeChip: View {
     let text: String
     var detail: String?
+    var systemImage: String? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var hovering = false
@@ -21,12 +22,19 @@ struct HomeChip: View {
     var body: some View {
         let dark = colorScheme == .dark
         HStack(spacing: 8) {
-            Text(text)
-                .font(FineHomeFont.label(text, size: 12))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 220, alignment: .leading)
-                .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .accessibilityHidden(true)
+                }
+                Text(text)
+                    .font(FineHomeFont.label(text, size: 12))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 220, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
             if let detail {
                 Text(detail).font(FineHomeFont.mono(11)).opacity(0.5)
             }

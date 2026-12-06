@@ -33,27 +33,11 @@ enum AgySessionResolver {
 
     /// `ps -axo pid=,ppid=,command=` 표에서 그 sm 세션의 peer-hold 아래 있는 agy 프로세스들.
     static func agyProcesses(heldName: String, psOutput: String) -> [pid_t] {
-        var children: [pid_t: [pid_t]] = [:]
-        var commands: [pid_t: String] = [:]
-        for line in psOutput.split(whereSeparator: \.isNewline) {
-            let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-            guard fields.count == 3, let pid = pid_t(fields[0]), let ppid = pid_t(fields[1]) else { continue }
-            children[ppid, default: []].append(pid)
-            commands[pid] = String(fields[2])
+        let table = SmSessionBridge.ProcessTable(psOutput: psOutput)
+        return table.descendants(of: heldName).filter { pid in
+            let executable = table.commands[pid]?.split(separator: " ").first.map(String.init) ?? ""
+            return URL(fileURLWithPath: executable).lastPathComponent == "agy"
         }
-        let marker = "--env PEER_NAME=\(heldName) "
-        let holders = commands.filter { $0.value.contains("peer-hold") && $0.value.contains(marker) }.map(\.key)
-        var found: [pid_t] = []
-        var queue = holders
-        var seen = Set(queue)
-        while let pid = queue.popLast() {
-            for child in children[pid] ?? [] where seen.insert(child).inserted {
-                queue.append(child)
-                let executable = commands[child]?.split(separator: " ").first.map(String.init) ?? ""
-                if URL(fileURLWithPath: executable).lastPathComponent == "agy" { found.append(child) }
-            }
-        }
-        return found.sorted()
     }
 
     static func conversationID(

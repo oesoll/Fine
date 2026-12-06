@@ -31,6 +31,14 @@ session. Quitting Fine only detaches its views, so reopening the app reconnects
 to the same sessions. This differs from closing an sm panel, which only removes
 that view.
 
+For a terminal without an agent, click the terminal chip below the composer,
+press and hold **새 대화** in the sidebar, or run `fine shell`. A single click on
+**새 대화** still opens the composer. Each shell starts in your home directory.
+With sm, the shell is an sm session too, so quitting and reopening Fine brings
+back the same shell with whatever runs in it. If the shell itself is lost (a
+restart of the Mac), Fine opens a new one and reopens the Claude, Codex or agy
+conversation that was running in it.
+
 ## Why
 
 Four agents means four terminal windows and nowhere that remembers which

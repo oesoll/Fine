@@ -21,6 +21,10 @@ struct QuickSessionSnapshot: Codable, Equatable, Identifiable {
     var parentID: UUID?
     /// sm 모드에서 이 탭이 보는 sm 세션 이름. Fine을 다시 띄우면 이 이름으로 다시 붙는다.
     var smSessionName: String? = nil
+    /// Absent in older snapshots, which always represented conversations.
+    var isShell: Bool? = nil
+    /// 명령 셸에서 돌던 하니스(셸 탭만). 셸이 사라졌다 다시 뜨면 이 대화를 다시 연다.
+    var shellAgent: ShellAgent? = nil
 }
 
 struct WindowState: Codable, Identifiable, Equatable {

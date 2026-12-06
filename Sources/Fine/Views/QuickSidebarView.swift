@@ -10,6 +10,8 @@ struct QuickSidebarView: View {
     @Environment(\.sidebarFloating) private var floating
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isHoveringNew = false
+    @State private var isPressedNew = false
+    @State private var isHoldingNew = false
     @AppStorage("recentConversationsExpanded") private var recentExpanded = true
 
     private var palette: FinePalette { .resolve(colorScheme) }
@@ -37,30 +39,72 @@ struct QuickSidebarView: View {
 
     private var newConversationRow: some View {
         HStack(spacing: 4) {
-            Button {
-                appState.showHome()
-            } label: {
-                HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                ZStack {
                     Image(systemName: "plus")
                         .font(.system(size: FineTheme.iconSize, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: FineTheme.iconFrame)
-                    Text("새 대화")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 0)
+                        .opacity(isHoldingNew ? 0 : 1)
+                    Image(systemName: "terminal")
+                        .font(.system(size: FineTheme.iconSize, weight: .medium))
+                        .opacity(isHoldingNew ? 1 : 0)
                 }
-                .padding(.vertical, FineTheme.rowVerticalPadding)
-                .padding(.horizontal, FineTheme.rowHorizontalPadding)
-                .background(
-                    RoundedRectangle(cornerRadius: FineTheme.rowCornerRadius, style: .continuous)
-                        .fill(isHoveringNew ? FineTheme.hoverFill : .clear)
-                )
-                .contentShape(Rectangle())
+                .foregroundStyle(.primary)
+                .frame(width: FineTheme.iconFrame)
+                .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 1.0),
+                           value: isHoldingNew)
+
+                Text("새 대화")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 4)
+
+                Text("터미널")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .opacity(isHoldingNew ? 1 : 0)
+                    .animation(.easeOut(duration: 0.14), value: isHoldingNew)
             }
-            .buttonStyle(.plain)
-            .onHover { isHoveringNew = $0 }
+            .padding(.vertical, FineTheme.rowVerticalPadding)
+            .padding(.horizontal, FineTheme.rowHorizontalPadding)
+            .background {
+                let shape = RoundedRectangle(cornerRadius: FineTheme.rowCornerRadius, style: .continuous)
+                let fill = Color.primary.opacity(palette.isDark ? 0.12 : 0.08)
+                ZStack {
+                    shape.fill(isHoveringNew || isPressedNew ? FineTheme.hoverFill : .clear)
+                    if reduceMotion {
+                        shape.fill(fill)
+                            .opacity(isHoldingNew ? 1 : 0)
+                            .animation(.easeOut(duration: 0.14), value: isHoldingNew)
+                    } else {
+                        shape.fill(fill)
+                            .scaleEffect(x: isHoldingNew ? 1 : 0, y: 1, anchor: .leading)
+                            .animation(isHoldingNew ? .linear(duration: 0.34)
+                                                    : .spring(response: 0.24, dampingFraction: 1.0),
+                                       value: isHoldingNew)
+                    }
+                }
+                .clipShape(shape)
+            }
+            .scaleEffect(isPressedNew && !reduceMotion ? 0.97 : 1)
+            .opacity(isPressedNew ? 0.86 : 1)
+            .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.3, dampingFraction: 1.0),
+                       value: isPressedNew)
             .animation(.easeOut(duration: 0.14), value: isHoveringNew)
+            .contentShape(Rectangle())
+            .overlay {
+                PressHoldInteraction(
+                    accessibilityLabel: "새 대화",
+                    toolTip: "새 대화 · 길게 누르면 새 터미널 열기",
+                    onPressedChanged: { isPressedNew = $0 },
+                    onHoldingChanged: { isHoldingNew = $0 },
+                    onHoverChanged: { isHoveringNew = $0 },
+                    onTap: { appState.showHome() },
+                    onHold: { appState.addShell() }
+                )
+            }
+            .help("새 대화 · 길게 누르면 새 터미널 열기")
+            .accessibilityAction(named: Text("새 터미널 열기")) { appState.addShell() }
 
             AppearanceToggle()
             sidebarToggle
@@ -325,6 +369,11 @@ private struct QuickSessionRow: View {
                         if !focused, isRenaming { commitRename() }
                     }
             } else {
+                if session.isShell {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary.opacity(isSelected ? 0.85 : 0.6))
+                }
                 Text(session.name)
                     .font(.system(size: isChild ? 12 : 13, weight: isSelected ? .semibold : .medium))
                     .lineLimit(1)
@@ -379,7 +428,7 @@ private struct QuickSessionRow: View {
             }
         }
         .overlay {
-            SessionRowInteraction(item: drag, title: "\(session.name), \(session.configuration.harness.title)",
+            SessionRowInteraction(item: drag, title: session.isShell ? session.name : "\(session.name), \(session.configuration.harness.title)",
                                   onSelect: onSelect, onDrop: onDropSession,
                                   onTarget: { insertionEdge = $0 })
         }
@@ -393,7 +442,7 @@ private struct QuickSessionRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("대화 종료")
+                .help(session.isShell ? "셸 종료" : "대화 종료")
                 .padding(.trailing, 4)
             }
         }

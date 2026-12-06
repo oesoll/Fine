@@ -139,6 +139,7 @@ enum ControlCommands {
 
         case "tab.restart":
             let (entry, windowIndex, session, _) = try tab(r)
+            guard !session.isShell else { throw fail("shell tabs have no conversation to restart — close it and run fine shell") }
             guard session.configuration.harness != .opencode else {
                 throw fail("OpenCode sessions cannot be restarted with another model (same limit as the UI picker)")
             }
@@ -210,7 +211,7 @@ enum ControlCommands {
             let data = try JSONEncoder.pretty.encode(WindowStateStorage.shared.states)
             return try JSONSerialization.jsonObject(with: data)
 
-        case "appearance.toggle", "session.find", "conversations.list", "models.list", "session.new", "session.resume", "window.new", "tab.read", "tab.write", "tab.keys", "tab.theme", "tab.transcript", "tab.attach":
+        case "appearance.toggle", "session.find", "conversations.list", "models.list", "session.new", "session.shell", "session.resume", "window.new", "tab.read", "tab.write", "tab.keys", "tab.theme", "tab.transcript", "tab.attach":
             throw fail("internal: async command reached sync dispatcher")
         default:
             throw fail("unknown command: \(r.command)")
@@ -354,6 +355,7 @@ enum ControlCommands {
 
         case "tab.transcript":
             let (_, _, session, _) = try tab(r)
+            guard !session.isShell else { throw fail("shell tabs have no conversation transcript — use fine read") }
             guard let sessionID = session.resumableSessionID else {
                 throw fail("tab has no conversation id yet — the harness has not written a session")
             }
@@ -401,10 +403,15 @@ enum ControlCommands {
             }
             return true
 
-        case "session.new", "session.resume":
+        case "session.new", "session.shell", "session.resume":
             let run: (WindowEntry, Int) -> Void = { entry, windowIndex in
                 do {
-                    if r.command == "session.resume" {
+                    if r.command == "session.shell" {
+                        // 부르는 탭이 같은 창에 있으면 그 아래로 묶는다(session.new와 같다).
+                        let parent = r.string("parent").flatMap { UUID(uuidString: $0) }
+                            .flatMap { id in entry.state.sessions.contains { $0.id == id } ? id : nil }
+                        entry.state.addShell(parentID: parent)
+                    } else if r.command == "session.resume" {
                         guard let id = r.string("id"), !id.isEmpty else { throw fail("id required") }
                         try resume(id: id, harnessRaw: r.string("harness"), in: entry)
                     } else {
@@ -628,14 +635,12 @@ enum ControlCommands {
     }
 
     private static func describe(_ s: TerminalSession, index: Int, in entry: WindowEntry, windowIndex: Int) -> [String: Any] {
-        [
+        var row: [String: Any] = [
             "index": index,
             "id": s.id.uuidString,
             "name": s.name,
-            "harness": s.configuration.harness.rawValue,
-            "model": s.configuration.modelID,
-            "effort": s.configuration.effort.rawValue,
-            "proxy": s.configuration.proxyEnabled,
+            "harness": s.isShell ? "shell" : s.configuration.harness.rawValue,
+            "proxy": s.isShell ? false : s.configuration.proxyEnabled,
             "sessionId": s.resumableSessionID ?? "",
             // 이 탭이 보는 sm 세션(sm 모드). sm reveal이 이것으로 Fine 탭을 찾는다. 직접 띄운 탭은 "".
             "smSession": s.smSessionName ?? "",
@@ -645,6 +650,17 @@ enum ControlCommands {
             "window": entry.state.windowStateID.uuidString,
             "windowIndex": windowIndex,
         ]
+        // 셸 안에서 도는 하니스(셸이 사라졌다 다시 뜨면 이 대화를 다시 연다).
+        if s.isShell, let agent = s.shellAgent {
+            row["shellAgent"] = ["harness": agent.harness.rawValue, "conversationID": agent.conversationID,
+                                 "directory": agent.directory, "command": agent.command]
+        }
+        // 셸에는 대화 설정이 없다 — 모델·effort 키 자체를 싣지 않는다.
+        if !s.isShell {
+            row["model"] = s.configuration.modelID
+            row["effort"] = s.configuration.effort.rawValue
+        }
+        return row
     }
 
     nonisolated private static func describe(_ c: QuickConversation) -> [String: Any] {

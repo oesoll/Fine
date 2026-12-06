@@ -71,19 +71,8 @@ enum SmSessionBridge {
         usesWrapper: Bool = QuickSessionPolicy.usesCcvWrapper
     ) -> Spawn? {
         var env = QuickSessionPolicy.environment(for: launch, configuration: configuration)
-        env["FINE_TAB_ID"] = tabID.uuidString.lowercased()   // sm-session where가 Fine 탭을 찾는 고리
+            .merging(tabEnvironment(tabID: tabID, path: path)) { $1 }
         env["CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"] = "1"
-        env["COLORTERM"] = "truecolor"
-        // 직접 띄울 때는 로그인 셸이 채우던 값. 깨끗하게 띄운 Fine에는 LANG이 없어, 그대로 두면 세션이 C 로캘로 돈다.
-        let inherited = ProcessInfo.processInfo.environment
-        env["LANG"] = inherited["LANG"] ?? "\(Locale.current.identifier).UTF-8"
-        // 사용자가 Fine에 준 렌더러 선택은 탭에도(시험은 0으로 fullscreen 판정을 건드리지 않는다 — 시험 파일 참고).
-        if let renderer = inherited["CLAUDE_CODE_NO_FLICKER"] { env["CLAUDE_CODE_NO_FLICKER"] = renderer }
-        // 깨끗하게 띄운 Fine의 PATH에는 ccv·ccx(~/myworld)가 없다. 런처 폴더(ccv가 없으면 claude의 폴더)를 앞에 둔다.
-        let launcherDirectory = (QuickSessionPolicy.ccvExecutablePath as NSString).deletingLastPathComponent
-        env["PATH"] = ([launcherDirectory] + path.split(separator: ":").map(String.init))
-            .reduce(into: [String]()) { if !$1.isEmpty && !$0.contains($1) { $0.append($1) } }
-            .joined(separator: ":")
         let model = !configuration.isDefaultModel
         switch configuration.harness {
         case .claude:
@@ -115,6 +104,79 @@ enum SmSessionBridge {
             // sm 세션 종류에 없는 엔진은 셸 세션에 Fine의 명령을 싣는다. -i: 제공자 키가 ~/.zshrc에 있다.
             let command = QuickSessionPolicy.launchCommand(for: launch, configuration: configuration)
             return Spawn(name: name, kind: "shell", cwd: workingDirectory, env: env, args: ["-i", "-c", command])
+        }
+    }
+
+    /// 명령 셸 탭: 사용자의 로그인 셸 하나(세션 층이 `$SHELL -l`에 이 인자를 붙인다). 에이전트 탭처럼 holder가
+    /// 붙잡으므로 Fine을 다시 띄워도 같은 셸이, 그 안에서 돌던 프로그램째 남는다. 셸이 통째로 사라졌다 다시 뜨면
+    /// 세션 층은 빈 셸로 되살린다 — 그 안에서 돌던 하니스는 Fine이 다시 연다(ShellAgentWatch).
+    static func shellSpawn(name: String, tabID: UUID, workingDirectory: String, path: String) -> Spawn {
+        Spawn(name: name, kind: "shell", cwd: workingDirectory, env: tabEnvironment(tabID: tabID, path: path), args: ["-i"])
+    }
+
+    /// Fine 탭이 띄우는 세션이면 무엇이든 받는 환경.
+    private static func tabEnvironment(tabID: UUID, path: String) -> [String: String] {
+        var env: [String: String] = [:]
+        env["FINE_TAB_ID"] = tabID.uuidString.lowercased()   // sm-session where가 Fine 탭을 찾는 고리
+        env["COLORTERM"] = "truecolor"
+        // 직접 띄울 때는 로그인 셸이 채우던 값. 깨끗하게 띄운 Fine에는 LANG이 없어, 그대로 두면 세션이 C 로캘로 돈다.
+        let inherited = ProcessInfo.processInfo.environment
+        env["LANG"] = inherited["LANG"] ?? "\(Locale.current.identifier).UTF-8"
+        // 사용자가 Fine에 준 렌더러 선택은 탭에도(시험은 0으로 fullscreen 판정을 건드리지 않는다 — 시험 파일 참고).
+        if let renderer = inherited["CLAUDE_CODE_NO_FLICKER"] { env["CLAUDE_CODE_NO_FLICKER"] = renderer }
+        // 깨끗하게 띄운 Fine의 PATH에는 ccv·ccx(~/myworld)가 없다. 런처 폴더(ccv가 없으면 claude의 폴더)를 앞에 둔다.
+        let launcherDirectory = (QuickSessionPolicy.ccvExecutablePath as NSString).deletingLastPathComponent
+        env["PATH"] = ([launcherDirectory] + path.split(separator: ":").map(String.init))
+            .reduce(into: [String]()) { if !$1.isEmpty && !$0.contains($1) { $0.append($1) } }
+            .joined(separator: ":")
+        return env
+    }
+
+    /// `ps -axo pid=,ppid=,command=` 한 번으로 본 프로세스 관계. sm 세션을 붙잡은 peer-hold와 그 아래를 찾는다
+    /// (holder는 세션 이름을 `--env PEER_NAME=<이름>`으로 받는다).
+    struct ProcessTable {
+        private(set) var children: [pid_t: [pid_t]] = [:]
+        private(set) var commands: [pid_t: String] = [:]
+
+        init(psOutput: String) {
+            for line in psOutput.split(whereSeparator: \.isNewline) {
+                let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+                guard fields.count == 3, let pid = pid_t(fields[0]), let ppid = pid_t(fields[1]) else { continue }
+                children[ppid, default: []].append(pid)
+                commands[pid] = String(fields[2])
+            }
+        }
+
+        static func current() -> ProcessTable? {
+            guard let result = try? SmSessionBridge.invoke("/bin/ps", ["-axo", "pid=,ppid=,command="],
+                                                           environment: ProcessInfo.processInfo.environment, timeout: 5),
+                  result.status == 0 else { return nil }
+            return ProcessTable(psOutput: result.output)
+        }
+
+        /// 그 sm 세션을 붙잡은 peer-hold들.
+        func holders(of name: String) -> [pid_t] {
+            let marker = "--env PEER_NAME=\(name) "
+            return commands.filter { $0.value.contains("peer-hold") && $0.value.contains(marker) }.map(\.key).sorted()
+        }
+
+        /// holder가 띄운 프로세스(셸 세션이면 그 셸).
+        func heldChild(of name: String) -> pid_t? {
+            holders(of: name).lazy.compactMap { children[$0]?.min() }.first
+        }
+
+        /// holder 아래의 모든 프로세스.
+        func descendants(of name: String) -> [pid_t] {
+            var found: [pid_t] = []
+            var queue = holders(of: name)
+            var seen = Set(queue)
+            while let pid = queue.popLast() {
+                for child in children[pid] ?? [] where seen.insert(child).inserted {
+                    queue.append(child)
+                    found.append(child)
+                }
+            }
+            return found.sorted()
         }
     }
 

@@ -18,6 +18,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     @Published var isModelPickerPresented = false
 
     let launch: QuickLaunch
+    let isShell: Bool
     let configuration: QuickSessionConfiguration
     private let initialName: String
     private(set) var terminalView: FineTerminalView?
@@ -62,6 +63,17 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     private var reconnecting = false
     /// 세션이 사라졌을 때(sm 기록이 없음) 같은 대화로 다시 띄우는 데 쓰는 환경.
     private var heldEnvironment: [String: String] = [:]
+    /// 명령 셸에서 돌던 하니스(ShellAgentWatch). 셸이 사라졌다 새 셸로 뜨면 그 안에서 이 대화를 다시 연다.
+    private(set) var shellAgent: ShellAgent?
+    private var shellWatchTimer: Timer?
+    private var shellWatchGeneration = UUID()
+    private var shellProbeInFlight = false
+    private let shellProbe = ShellAgentProbe()
+    private static let shellProbeQueue = DispatchQueue(label: "Fine.ShellAgent", qos: .utility)
+    /// 셸 탭이 안의 하니스를 보는 간격. 이보다 짧게 돌다 셸이 사라진 하니스는 다시 열지 못한다.
+    static var shellWatchInterval: TimeInterval = 5
+    /// 앱이 내려가는 중: 직접 띄운 셸이 끝나도 사용자가 끝낸 것으로 읽지 않는다.
+    private var isTerminating = false
 
     var resumableSessionID: String? { sessionId }
     var currentLaunch: QuickLaunch {
@@ -74,12 +86,14 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         name: String = QuickSessionPolicy.initialSessionName,
         launch: QuickLaunch = .blank,
         configuration: QuickSessionConfiguration = .default,
+        isShell: Bool = false,
         configurationStorage: QuickSessionConfigurationStorage = .shared
     ) {
         self.id = id
         self.name = name
         self.initialName = name
         self.launch = launch
+        self.isShell = isShell
         self.configuration = configuration
         self.configurationStorage = configurationStorage
         if case .resume(let sessionId) = launch {
@@ -99,11 +113,13 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             name: snapshot.name,
             launch: snapshot.conversationID.map { .resume(sessionId: $0) } ?? .blank,
             configuration: snapshot.configuration,
+            isShell: snapshot.isShell == true,
             configurationStorage: configurationStorage
         )
         isNameUserSet = snapshot.isNameUserSet ?? false
         parentID = snapshot.parentID
         smSessionName = snapshot.smSessionName
+        if isShell { shellAgent = snapshot.shellAgent }
         // Fine이 띄운 세션은 탭 UUID에서 온 이름이다. 그렇지 않으면 sm에서 옮겨 온 세션 — 붙기만 한다.
         if let held = snapshot.smSessionName, held != SmSessionBridge.name(for: snapshot.id) { attachesOnly = true }
     }
@@ -125,7 +141,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             configuration: configuration,
             isNameUserSet: isNameUserSet ? true : nil,
             parentID: parentID,
-            smSessionName: smSessionName
+            smSessionName: smSessionName,
+            isShell: isShell ? true : nil,
+            shellAgent: isShell ? shellAgent : nil
         )
     }
 
@@ -154,16 +172,18 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         let view = FineTerminalView(
             // 터미널은 UI에서만 만들어진다. 외형 조회는 메인 액터에 묶여 있다.
             palette: MainActor.assumeIsolated { TerminalPalette.current(configuration.harness) },
-            statusText: configuration.terminalStatus,
+            statusText: isShell ? "명령 셸" : configuration.terminalStatus,
             harness: configuration.harness,
             // OpenCode draws its own input and status rows at the bottom; only
             // Claude Code's hint row is replaced by Fine's status rail.
-            cropsFooterRow: configuration.harness == .claude
+            cropsFooterRow: !isShell && configuration.harness == .claude
         )
         view.translatesAutoresizingMaskIntoConstraints = false
-        view.onStatusClick = { [weak self] in
-            DispatchQueue.main.async {
-                self?.isModelPickerPresented = true
+        if !isShell {
+            view.onStatusClick = { [weak self] in
+                DispatchQueue.main.async {
+                    self?.isModelPickerPresented = true
+                }
             }
         }
         view.onExit = { [weak self] in
@@ -196,14 +216,6 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         controlFingerprint = UUID().uuidString
         identityStartedAt = Date()
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        let executableName = "-" + (shell as NSString).lastPathComponent
-        let directory = QuickSessionPolicy.ensureWorkingDirectory()
-        // Pin a restored "latest" launch before starting the CLI so title lookup
-        // and the actual resume command use exactly the same conversation.
-        let effectiveLaunch = HarnessSessionStore.local.resolvingLatest(
-            currentLaunch, harness: configuration.harness, workingDirectory: directory
-        )
-        if case .resume(let id) = effectiveLaunch { sessionId = id }
         let base = ProcessInfo.processInfo.environment
         var environment = base
         environment["TERM"] = "xterm-256color"
@@ -216,6 +228,28 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         if environment["FINE_HOME"] != nil { environment["HOME"] = FinePaths.home.path }
         environment.removeValue(forKey: "TMUX")
         environment.removeValue(forKey: "TMUX_PANE")
+        if isShell {
+            // 셸도 에이전트 탭처럼 sm 세션(holder)이 붙잡는다 — Fine을 다시 띄워도 같은 셸이 남는다.
+            if let executable = SmSessionBridge.executable {
+                let name = smSessionName ?? SmSessionBridge.name(for: id)
+                heldEnvironment = environment
+                let spawn = smSessionName == nil
+                    ? SmSessionBridge.shellSpawn(name: name, tabID: id, workingDirectory: FinePaths.home.path,
+                                                 path: environment["PATH"] ?? "")
+                    : nil
+                startHeld(name: name, spawn: spawn, environment: environment, executable: executable)
+                return
+            }
+            startDirect(shell: shell, arguments: ["-il"], environment: environment,
+                        base: base, directory: FinePaths.home.path)
+            return
+        }
+        let directory = QuickSessionPolicy.ensureWorkingDirectory()
+        // Pin "latest" before launching so title lookup and resume agree.
+        let effectiveLaunch = HarnessSessionStore.local.resolvingLatest(
+            currentLaunch, harness: configuration.harness, workingDirectory: directory
+        )
+        if case .resume(let id) = effectiveLaunch { sessionId = id }
         environment = QuickSessionPolicy.applyingEnvironment(
             environment,
             launch: effectiveLaunch,
@@ -240,11 +274,14 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             }
         }
 
-        let launch = Self.agentWrapped(
-            executable: shell,
-            execName: executableName,
-            arguments: Self.launchArguments(launch: effectiveLaunch, configuration: configuration)
-        )
+        startDirect(shell: shell, arguments: Self.launchArguments(launch: effectiveLaunch, configuration: configuration),
+                    environment: environment, base: base, directory: directory)
+    }
+
+    private func startDirect(shell: String, arguments: [String], environment: [String: String],
+                             base: [String: String], directory: String) {
+        let launch = Self.agentWrapped(executable: shell, execName: "-" + (shell as NSString).lastPathComponent,
+                                       arguments: arguments)
         let view = getOrCreateTerminal()
         let surface = view.start(Self.ghosttyLaunch(
             executable: launch.executable,
@@ -260,7 +297,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         }
         isRunning = true
         startError = nil
-        beginIdentityUpdates()
+        beginUpdates()
     }
 
     /// 이 탭의 sm 세션을 맡는다. `spawn`이 있으면 세션을 만들고(에이전트가 등록될 때까지 몇 초 — 뒤에서),
@@ -278,7 +315,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         heldGeneration = generation
         heldReady = spawn == nil
         guard let spawn else {
-            beginIdentityUpdates()
+            beginUpdates()
             if isVisible { raiseHeld() }
             return
         }
@@ -294,10 +331,85 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                     return
                 }
                 self.heldReady = true
-                self.beginIdentityUpdates()
+                self.beginUpdates()
                 if self.isVisible { self.raiseHeld() }
             }
         }
+    }
+
+    /// 띄운 뒤 할 일: 대화 탭은 대화 ID·제목을 찾고, 셸 탭은 안에서 도는 하니스를 본다.
+    private func beginUpdates() {
+        if isShell { startShellWatch() } else { beginIdentityUpdates() }
+    }
+
+    private func startShellWatch() {
+        shellWatchTimer?.invalidate()
+        shellWatchGeneration = UUID()
+        shellProbeInFlight = false
+        // 셸이 막 떴으면 rc 파일을 읽는 중이다 — 첫 확인은 조금 뒤에.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.probeShell() }
+        let timer = Timer.scheduledTimer(withTimeInterval: Self.shellWatchInterval, repeats: true) { [weak self] _ in
+            self?.probeShell()
+        }
+        timer.tolerance = 1
+        shellWatchTimer = timer
+    }
+
+    private func probeShell() {
+        guard isShell, isRunning, !shellProbeInFlight else { return }
+        let held = heldSessionName
+        let foreground = held == nil ? terminalView?.foregroundProcessIdentifier : nil
+        guard held != nil || foreground != nil else { return }
+        shellProbeInFlight = true
+        let generation = shellWatchGeneration
+        let probe = shellProbe
+        let usesCcv = QuickSessionPolicy.usesCcvWrapper
+        Self.shellProbeQueue.async { [weak self] in
+            let sample = probe.sample(heldName: held, foreground: foreground, usesCcv: usesCcv)
+            DispatchQueue.main.async {
+                guard let self, self.shellWatchGeneration == generation else { return }
+                self.shellProbeInFlight = false
+                guard let sample else { return }
+                self.applyShellAction(ShellAgentWatch.decide(record: self.shellAgent, sample: sample), shell: sample.shell)
+            }
+        }
+    }
+
+    private func applyShellAction(_ action: ShellAgentWatch.Action, shell: String) {
+        switch action {
+        case .none:
+            return
+        case .record(let agent):
+            shellAgent = agent
+        case .clear:
+            shellAgent = nil
+        case .resume(let agent):
+            // 한 번만 친다: 이 셸에서 친 것으로 적어 두면, 하니스가 뜨지 못하고 셸로 돌아왔을 때 다시 치지 않고 지운다.
+            var typed = agent
+            typed.shell = shell
+            shellAgent = typed
+            typeIntoShell(agent.command + "\r")
+        }
+        persistenceHandler?()
+    }
+
+    private func typeIntoShell(_ text: String) {
+        let data = Data(text.utf8)
+        if let held = heldSessionName, let executable = SmSessionBridge.executable {
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { try SmSessionBridge.input(held, data, executable: executable) }
+                catch { NSLog("Fine: could not resume the shell's harness: %@", String(describing: error)) }
+            }
+        } else {
+            _ = write(data)
+        }
+    }
+
+    /// 셸이 스스로 끝났다(exit·sm stop): 그 안의 하니스도 끝난 것으로 본다 — 다음 셸에서 다시 열지 않는다.
+    private func forgetShellAgent() {
+        guard shellAgent != nil else { return }
+        shellAgent = nil
+        persistenceHandler?()
     }
 
     private var isHeld: Bool { smSessionName != nil && SmSessionBridge.isAvailable }
@@ -409,6 +521,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     private func surfaceDidExit() {
         guard isHeld, let name = smSessionName, let view = terminalView else {
             isRunning = false
+            if isShell, !isTerminating { forgetShellAgent() }
             return
         }
         heldAttached = false
@@ -434,10 +547,11 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                         self.raiseHeld()
                     }
                 case "stopped":
-                    view.stage.caption = "멈춤 · 아무 키나 누르면 깨어납니다"
+                    if self.isShell { self.forgetShellAgent() }
+                    view.stage.caption = self.stoppedCaption
                     view.stage.onKeyWhileResting = { [weak self] in self?.raiseHeld() }
                 case "gone", nil:
-                    view.stage.caption = "세션이 끝났습니다 · 아무 키나 누르면 이 대화를 다시 엽니다"
+                    view.stage.caption = self.goneCaption
                     view.stage.onKeyWhileResting = { [weak self] in self?.reopenHeld() }
                 default:
                     // 쉬는 중·깨는 중·준비됨(연결만 끊김): 보이는 탭이면 바로 다시 붙는다.
@@ -457,27 +571,43 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         stopStateWatch()
         switch state {
         case "gone":
-            view.rest(caption: "세션이 끝났습니다 · 아무 키나 누르면 이 대화를 다시 엽니다")
+            view.rest(caption: goneCaption)
             view.stage.onKeyWhileResting = { [weak self] in self?.reopenHeld() }
         case "asleep":
             view.rest(caption: nil)
             view.stage.onKeyWhileResting = { [weak self] in self?.raiseHeld() }
             if isVisible { raiseHeld() }
         default:
-            view.rest(caption: "멈춤 · 아무 키나 누르면 깨어납니다")
+            if isShell { forgetShellAgent() }
+            view.rest(caption: stoppedCaption)
             view.stage.onKeyWhileResting = { [weak self] in self?.raiseHeld() }
         }
+    }
+
+    private var stoppedCaption: String {
+        isShell ? "셸이 끝났습니다 · 아무 키나 누르면 새 셸을 엽니다" : "멈춤 · 아무 키나 누르면 깨어납니다"
+    }
+
+    private var goneCaption: String {
+        isShell ? "셸이 없습니다 · 아무 키나 누르면 새 셸을 엽니다" : "세션이 끝났습니다 · 아무 키나 누르면 이 대화를 다시 엽니다"
     }
 
     /// sm 기록까지 사라진 세션을 같은 대화로 다시 띄운다(아는 대화가 없으면 빈 대화).
     private func reopenHeld() {
         guard let name = smSessionName, let executable = SmSessionBridge.executable, !heldAttached else { return }
         let launch: QuickLaunch = sessionId.map { .resume(sessionId: $0) } ?? .blank
-        guard !attachesOnly,
-              let spawn = SmSessionBridge.spawn(name: name, tabID: id, launch: launch, configuration: configuration,
-                                                workingDirectory: QuickSessionPolicy.ensureWorkingDirectory(),
-                                                path: heldEnvironment["PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? "")
-        else {
+        let path = heldEnvironment["PATH"] ?? ProcessInfo.processInfo.environment["PATH"] ?? ""
+        // 셸 탭은 셸로 다시 띄운다(대화 설정은 기본값 Claude라, 그대로 두면 Claude 탭이 된다).
+        let spawn: SmSessionBridge.Spawn?
+        if attachesOnly {
+            spawn = nil
+        } else if isShell {
+            spawn = SmSessionBridge.shellSpawn(name: name, tabID: id, workingDirectory: FinePaths.home.path, path: path)
+        } else {
+            spawn = SmSessionBridge.spawn(name: name, tabID: id, launch: launch, configuration: configuration,
+                                          workingDirectory: QuickSessionPolicy.ensureWorkingDirectory(), path: path)
+        }
+        guard let spawn else {
             startError = "sm 세션 \(name)이 없습니다"
             isRunning = false
             return
@@ -509,8 +639,13 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     ) -> GhosttyTerminalView.Launch {
         let set = environment.filter { base[$0.key] != $0.value }
         let unset = base.keys.filter { environment[$0] == nil }.sorted()
-        var words: [String] = []
-        if !unset.isEmpty { words = ["/usr/bin/env"] + unset.flatMap { ["-u", $0] } }
+        var overrides = unset.flatMap { ["-u", $0] }
+        // On macOS libghostty goes through login(1), which resets HOME after applying surface
+        // variables. An isolated Fine instance must restore its home on the child side of login.
+        if environment["FINE_HOME"] != nil, let home = environment["HOME"] {
+            overrides.append("HOME=" + home)
+        }
+        var words = overrides.isEmpty ? [] : ["/usr/bin/env"] + overrides
         words += [executable] + arguments
         return .init(command: words.map(shellQuoted).joined(separator: " "),
                      workingDirectory: workingDirectory, environment: set)
@@ -813,6 +948,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     /// 앱 종료 경로 — 비동기 승격이 실행될 기회가 없으므로 동기적으로 종료한다.
     /// sm 세션은 떼기만 한다: Fine을 다시 띄우면 같은 이름으로 다시 붙고, 재부팅 뒤엔 sm restore가 되살린다.
     func cleanupForTermination() {
+        isTerminating = true
         if smSessionName != nil {
             detachSurface()
             return
@@ -838,6 +974,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         identityTimer?.invalidate()
         identityTimer = nil
         titleCancellable = nil
+        shellWatchTimer?.invalidate()
+        shellWatchTimer = nil
+        shellWatchGeneration = UUID()
     }
 
     /// 붙어 있던 `sm-session attach`만 끝낸다(에이전트는 holder 아래에서 계속 돈다).

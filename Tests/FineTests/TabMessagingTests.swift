@@ -22,7 +22,7 @@ final class TabMessagingTests: XCTestCase {
             }
             func row(_ tab: FineTab) -> [String: Any] {
                 ["id": tab.id.uppercased(), "name": tab.name, "fingerprint": tab.fingerprint, "window": tab.window,
-                 "smSession": tab.smSession ?? ""]
+                 "smSession": tab.smSession ?? "", "harness": tab.isShell ? "shell" : "claude"]
             }
             switch command {
             case "tab.list": return tabs.map(row)
@@ -44,13 +44,16 @@ final class TabMessagingTests: XCTestCase {
     private let held = FineTab(id: "5e000000-0000-4000-8000-000000000004", name: "held", fingerprint: "fp-h", window: "W1",
                                smSession: "fine-5e000000")
 
+    private let shell = FineTab(id: "7a000000-0000-4000-8000-000000000005", name: "zsh", fingerprint: "fp-s", window: "W1",
+                               isShell: true)
+
     private var directory: URL!
     private let fake = FakeFine()
     private let clock = Clock()
 
     override func setUpWithError() throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("fine-guards-\(UUID().uuidString.prefix(8))")
-        fake.tabs = [worker, reviewer, elsewhere, held]
+        fake.tabs = [worker, reviewer, elsewhere, held, shell]
     }
 
     override func tearDownWithError() throws {
@@ -186,6 +189,33 @@ final class TabMessagingTests: XCTestCase {
         _ = try withoutPeer.read(held, lines: 5)
         try withoutPeer.message(held, shown: "held", text: "안녕")
         XCTAssertEqual(fake.written.last?.text, "[from lane | reply: peer say lane] 안녕")
+    }
+
+    /// 셸 탭에는 대화 메시지를 보내지 않는다(어느 길로도). 명시적 send/keys는 읽기 가드 아래 그대로 된다.
+    func testMessageIsRefusedOnShellTabsButRawInputWorks() throws {
+        let fine = messenger(MessageSender(tabID: worker.id))
+        let target = try fine.tab("zsh", address: false)
+        XCTAssertTrue(target.isShell)
+        XCTAssertFalse(try fine.tab("worker", address: false).isShell)
+
+        _ = try fine.read(target, lines: 5)
+        XCTAssertThrowsError(try fine.message(target, shown: "zsh", text: "hi")) {
+            XCTAssertTrue(self.message(of: $0).contains("shell tab"))
+        }
+        // 거부가 읽기를 소비하거나 무엇을 치지 않는다.
+        XCTAssertTrue(fake.written.isEmpty)
+        try fine.type(target, shown: "zsh", text: "ls")
+        XCTAssertThrowsError(try fine.keys(target, shown: "zsh", keys: ["Enter"]), "raw input still needs a fresh read")
+        _ = try fine.read(target, lines: 5)
+        try fine.keys(target, shown: "zsh", keys: ["Enter"])
+        XCTAssertEqual(fake.written.map(\.text), ["ls"])
+        XCTAssertEqual(fake.keys.map(\.keys), [["Enter"]])
+
+        // sm 세션을 가진 셸 표기여도 peer로 새지 않는다.
+        var heldShell = shell
+        heldShell.smSession = "fine-7a000000"
+        XCTAssertThrowsError(try messenger(MessageSender(peerName: "lane")).message(heldShell, shown: "zsh", text: "hi"))
+        XCTAssertTrue(fake.said.isEmpty)
     }
 
     func testMessageNeedsAReplyAddress() throws {

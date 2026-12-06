@@ -20,17 +20,28 @@ enum QuickSessionTitleResolver {
         sessionsDirectory: URL = QuickSessionTitleResolver.sessionsDirectory,
         expectedWorkingDirectory: String = QuickSessionPolicy.workingDirectory
     ) -> String? {
+        guard let record = record(processIdentifier: processIdentifier, sessionsDirectory: sessionsDirectory),
+              standardized(record.cwd) == standardized(expectedWorkingDirectory) else {
+            return nil
+        }
+        return record.sessionId
+    }
+
+    /// 그 pid의 Claude가 등록부에 적은 대화와 폴더(폴더를 따지지 않는다 — 명령 셸에서는 어디서든 띄운다).
+    static func record(
+        processIdentifier: pid_t,
+        sessionsDirectory: URL = QuickSessionTitleResolver.sessionsDirectory
+    ) -> (sessionId: String, cwd: String)? {
         let recordURL = sessionsDirectory
             .appendingPathComponent("\(processIdentifier)")
             .appendingPathExtension("json")
         guard let data = try? Data(contentsOf: recordURL),
               let record = try? JSONDecoder().decode(ClaudeSessionRecord.self, from: data),
               record.pid == processIdentifier,
-              UUID(uuidString: record.sessionId) != nil,
-              standardized(record.cwd) == standardized(expectedWorkingDirectory) else {
+              UUID(uuidString: record.sessionId) != nil else {
             return nil
         }
-        return record.sessionId
+        return (record.sessionId, record.cwd)
     }
 
     private static func standardized(_ path: String) -> String {

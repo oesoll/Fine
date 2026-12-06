@@ -92,8 +92,11 @@ struct FineTab: Equatable {
     var fingerprint: String // 탭의 프로세스가 바뀌면 바뀐다
     var window: String
     var smSession: String?
+    /// 대화가 아닌 셸 탭(harness "shell"). 입력은 화면에 치는 길(send/keys)뿐이다.
+    var isShell: Bool
 
-    init(id: String, name: String, fingerprint: String, window: String, smSession: String? = nil) {
+    init(id: String, name: String, fingerprint: String, window: String, smSession: String? = nil, isShell: Bool = false) {
+        self.isShell = isShell
         self.id = id.lowercased()
         self.name = name
         self.fingerprint = fingerprint
@@ -106,7 +109,8 @@ struct FineTab: Equatable {
             throw CLIError(message: "Fine returned no tab")
         }
         self.init(id: id, name: row["name"] as? String ?? "", fingerprint: row["fingerprint"] as? String ?? "",
-                  window: row["window"] as? String ?? "", smSession: row["smSession"] as? String)
+                  window: row["window"] as? String ?? "", smSession: row["smSession"] as? String,
+                  isShell: row["harness"] as? String == "shell")
     }
 
     var address: String { "fine:" + id }
@@ -243,6 +247,10 @@ struct TabMessenger {
     /// 그때는 보낸 뒤 읽고 `fine keys <tab> Enter`로 제출한다.
     @discardableResult
     func message(_ target: FineTab, shown: String, text: String) throws -> Delivery {
+        guard !target.isShell else {
+            throw CLIError(message: "\(shown) is a shell tab, not a conversation — fine msg would type chat text into a prompt. "
+                + "Use fine read, then fine send/keys for raw input")
+        }
         if let held = target.smSession, let peerSay {
             try peerSay(held, text)
             return .peer(held)

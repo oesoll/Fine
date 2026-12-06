@@ -196,6 +196,14 @@ struct QuickHomeView: View {
         let open = Set(appState.sessions.compactMap(\.resumableSessionID))
         let candidates = recents.conversations.filter { !open.contains($0.id) }.prefix(3)
         return HomeChipRow {
+            Button {
+                // A second click can reach the fading home before its controls leave the view tree.
+                if appState.selectedSession == nil { appState.addShell() }
+            } label: {
+                HomeChip(text: "명령 셸", systemImage: "terminal")
+            }
+            .buttonStyle(.finePress)
+            .help("에이전트 없이 새 터미널 열기")
             Button { setFinding(true) } label: {
                 HomeChip(text: "/찾기", detail: "⌘F")
             }

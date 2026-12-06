@@ -67,7 +67,7 @@ final class AppState: ObservableObject {
         var claimedConversations: Set<String> = []
         for session in sessions {
             // sm 세션을 보던 탭은 그 세션을 다시 맡는다. 붙는 것은 보이는 탭뿐이다 — 붙으면서 쉬던 세션을 깨운다.
-            if session.smSessionName != nil, SmSessionBridge.isAvailable {
+            if session.isShell || (session.smSessionName != nil && SmSessionBridge.isAvailable) {
                 session.startImmediately()
                 continue
             }
@@ -109,6 +109,15 @@ final class AppState: ObservableObject {
             configuration: configuration,
             configurationStorage: configurationStorage
         )
+        appendSession(session, parentID: parentID, startImmediately: startImmediately)
+    }
+
+    func addShell(parentID: UUID? = nil, startImmediately: Bool = true) {
+        let shell = TerminalSession(name: "명령 셸", isShell: true, configurationStorage: configurationStorage)
+        appendSession(shell, parentID: parentID, startImmediately: startImmediately)
+    }
+
+    private func appendSession(_ session: TerminalSession, parentID: UUID?, startImmediately: Bool) {
         bindPersistence(session)
         sessions.append(session)
         // 에이전트가 자기 탭에서 띄운 탭이면 그 아래로 묶는다.

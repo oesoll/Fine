@@ -17,6 +17,7 @@ fine — Fine을 터미널에서 조작한다
   fine list [--harness H] [-n N]            최근 대화 (claude|codex|opencode|agy)
   fine new [--harness H] [--model M] [--effort E] [--proxy] [--top] [prompt…]
                                             새 대화 (지정 안 한 값은 컴포저의 현재 기본값)
+  fine shell [--top]                        빈 셸 탭 (대화·모델 없음; read/send/keys로 다룬다, msg는 안 된다)
   fine resume <session-id> [--harness H]    대화 이어서 열기
   fine hide|unhide <session-id>             최근 목록에서 숨기기/되돌리기 (대화 파일은 그대로)
   fine hidden                               숨긴 대화 ID 목록
@@ -264,6 +265,10 @@ do {
         modelFlags(); if flags["proxy"] != nil { args["proxy"] = true }
         // Fine 탭 안의 에이전트가 띄운 탭은 그 탭 아래 하위 탭으로 묶인다. --top이면 묶지 않는다.
         if flags["top"] == nil, let tab = ProcessInfo.processInfo.environment["FINE_TAB_ID"] { args["parent"] = tab }
+    case ("shell", _):
+        command = "session.shell"
+        // fine new와 같다: Fine 탭 안에서 부르면 그 탭 아래 하위 탭, --top이면 묶지 않는다.
+        if flags["top"] == nil, let tab = ProcessInfo.processInfo.environment["FINE_TAB_ID"] { args["parent"] = tab }
     case ("resume", _):
         guard let id = sub else { throw CLIError(message: "usage: fine resume <session-id>") }
         command = "session.resume"; args["id"] = id
@@ -356,6 +361,7 @@ func render(command: String, result: Any) -> String {
         return ""
     }
     func model(_ t: [String: Any]) -> String {
+        if str(t["harness"]) == "shell" { return "" }
         let m = str(t["model"]); if m.isEmpty { return "default" }
         return (t["efforts"] == nil && !str(t["effort"]).isEmpty) ? "\(m) / \(str(t["effort"]))" : m
     }
@@ -373,7 +379,7 @@ func render(command: String, result: Any) -> String {
     case "tab.list", "tab.move":
         let rows = (result as? [[String: Any]] ?? []).map { t in ["w\(str(t["windowIndex"]))"] + tabRow(Int(str(t["index"])) ?? 0, t) }
         return table([["win"] + header] + rows)
-    case "tab.select", "tab.next", "tab.prev", "tab.restart", "session.new", "session.resume":
+    case "tab.select", "tab.next", "tab.prev", "tab.restart", "session.new", "session.shell", "session.resume":
         guard let t = result as? [String: Any] else { return "\(result)" }
         return table([header, tabRow(Int(str(t["index"])) ?? 0, t)])
     case "session.find":

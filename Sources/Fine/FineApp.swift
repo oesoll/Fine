@@ -112,6 +112,9 @@ struct FineCommands: Commands {
                 appState?.showHome()
             }
             .keyboardShortcut("t", modifiers: .command)
+
+            Button("새 명령 셸") { appState?.addShell() }
+                .disabled(appState == nil)
         }
 
         CommandGroup(after: .toolbar) {
