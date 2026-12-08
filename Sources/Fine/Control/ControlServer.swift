@@ -42,13 +42,17 @@ final class ControlServer {
 
     private let path: String
     private let handler: Handler
-    private var listenFD: Int32 = -1
+    private let healEvery: TimeInterval
     private var lockFD: Int32 = -1
     private var ownsSocket = false
+    /// The socket being accepted on, the inode its name had when bound, and the source that accepts on it.
+    private var listening: (fd: Int32, inode: ino_t, source: DispatchSourceRead)?
+    private var watchdog: DispatchSourceTimer?
     private let acceptQueue = DispatchQueue(label: "Fine.control.accept", qos: .utility)
 
-    init(path: String, handler: @escaping Handler) {
+    init(path: String, healEvery: TimeInterval = 5, handler: @escaping Handler) {
         self.path = path
+        self.healEvery = healEvery
         self.handler = handler
     }
 
@@ -65,32 +69,63 @@ final class ControlServer {
         lockFD = lock
         var started = false
         defer { if !started { stop() } }
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw ControlError.system("socket", errno) }
+        var addr = try address()
+        let probe = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard probe >= 0 else { throw ControlError.system("socket", errno) }
+        let active = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        close(probe)
+        guard !active else { throw ControlError.system("another Fine is listening", EADDRINUSE) }
+        try openSocket()
+        // The name can go while Fine runs: on 12/08 something removed ~/.fine/control.sock, Fine went on listening on
+        // a name nobody could reach, and every `fine` command failed until Fine was restarted. This process holds the
+        // lock, so the name is still its own: look now and then, and bind it again when it is gone.
+        let timer = DispatchSource.makeTimerSource(queue: acceptQueue)
+        timer.schedule(deadline: .now() + healEvery, repeating: healEvery)
+        timer.setEventHandler { [weak self] in self?.healIfGone() }
+        timer.resume()
+        watchdog = timer
+        started = true
+    }
+
+    func stop() {
+        acceptQueue.sync {
+            watchdog?.cancel(); watchdog = nil
+            listening?.source.cancel(); listening = nil
+        }
+        if ownsSocket { unlink(path); ownsSocket = false }
+        if lockFD >= 0 { close(lockFD); lockFD = -1 }
+    }
+
+    private func address() throws -> sockaddr_un {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(path.utf8CString)
         guard pathBytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
-            close(fd); throw ControlError.system("path too long", ENAMETOOLONG)
+            throw ControlError.system("path too long", ENAMETOOLONG)
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
             raw.copyBytes(from: pathBytes.map { UInt8(bitPattern: $0) })
         }
-        let active = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
-            }
-        }
-        guard !active else {
-            close(fd); throw ControlError.system("another Fine is listening", EADDRINUSE)
-        }
+        return addr
+    }
+
+    /// Binds the path and accepts on it, in place of any socket accepted on before. Only while this process holds the
+    /// lock: the name is ours then. Something that is not a socket at the path is left alone.
+    private func openSocket() throws {
+        var addr = try address()
         var existing = stat()
         if lstat(path, &existing) == 0 {
             guard existing.st_mode & mode_t(S_IFMT) == mode_t(S_IFSOCK) else {
-                close(fd); throw ControlError.system("socket path is not a socket", EEXIST)
+                throw ControlError.system("socket path is not a socket", EEXIST)
             }
             unlink(path)
         }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw ControlError.system("socket", errno) }
         let bound = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -100,24 +135,39 @@ final class ControlServer {
         ownsSocket = true
         chmod(path, 0o600)   // 같은 사용자만
         guard listen(fd, 16) == 0 else { let e = errno; close(fd); throw ControlError.system("listen", e) }
-        listenFD = fd
-        acceptQueue.async { [weak self] in self?.acceptLoop(fd) }
-        started = true
+        var mine = stat()
+        lstat(path, &mine)
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in self?.acceptWaiting(fd) }
+        source.setCancelHandler { close(fd) }
+        let previous = listening
+        listening = (fd, mine.st_ino, source)
+        source.resume()
+        previous?.source.cancel()
     }
 
-    func stop() {
-        if listenFD >= 0 { close(listenFD); listenFD = -1 }
-        if ownsSocket { unlink(path); ownsSocket = false }
-        if lockFD >= 0 { close(lockFD); lockFD = -1 }
+    private func healIfGone() {
+        guard let current = listening else { return }
+        var now = stat()
+        if lstat(path, &now) == 0 && now.st_ino == current.inode { return }
+        do {
+            try openSocket()
+            NSLog("Fine: the control socket %@ was gone; bound it again", path)
+        } catch {
+            // a file someone put there, or bind failed: the next look tries again
+        }
     }
 
-    private func acceptLoop(_ fd: Int32) {
+    private func acceptWaiting(_ fd: Int32) {
         while true {
             let client = accept(fd, nil, nil)
             if client < 0 {
-                if errno == EINTR { continue }
-                return
+                if errno == EINTR || errno == ECONNABORTED { continue }
+                if errno == EMFILE || errno == ENFILE { usleep(100_000) }   // out of descriptors: no busy loop
+                return   // EAGAIN: none waiting
             }
+            _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)   // accepted sockets inherit O_NONBLOCK
             var enabled: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
             var timeout = timeval(tv_sec: 5, tv_usec: 0)

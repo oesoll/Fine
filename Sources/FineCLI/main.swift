@@ -72,7 +72,26 @@ mac:fine:<UUID>)은 tmux-bridge가 PATH에 있을 때만 그쪽으로 넘긴다.
 
 struct CLIError: Error { let message: String }
 
+/// Whether a running Fine holds the socket's lock (it does for as long as it runs; see ControlServer.start).
+func fineHoldsTheSocket() -> Bool {
+    let fd = open(socketPath + ".lock", O_RDWR | O_CLOEXEC)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
+    return errno == EWOULDBLOCK
+}
+
 func send(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
+    if !FileManager.default.fileExists(atPath: socketPath) && fineHoldsTheSocket() {
+        // Fine runs but its socket name is gone (something removed it). Launching only brought the running Fine
+        // forward, and the command failed with nothing to say why, again and again (12/08 sm feedback). Fine binds
+        // the name again within seconds; wait for that, else say what happened.
+        let deadline = Date().addingTimeInterval(8)
+        while !FileManager.default.fileExists(atPath: socketPath) && Date() < deadline { usleep(200_000) }
+        guard FileManager.default.fileExists(atPath: socketPath) else {
+            throw CLIError(message: "Fine is running but its control socket \(socketPath) is gone: something removed it while Fine ran, and this Fine does not bind it again by itself. Quit and reopen Fine to bring it back (tabs that are sm sessions keep running).")
+        }
+    }
     if !FileManager.default.fileExists(atPath: socketPath) {
         FileHandle.standardError.write("fine: Fine not running — launching…\n".data(using: .utf8)!)
         let open = Process(); open.executableURL = URL(fileURLWithPath: "/usr/bin/open"); open.arguments = ["-g", "-b", bundleID]
