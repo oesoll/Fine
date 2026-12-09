@@ -487,8 +487,9 @@ enum ControlCommands {
                 switch row.kind {
                 case "codex": harness = .codex
                 case "claude": harness = .claude
+                case "agy": harness = .agy
                 default:
-                    completion(.error("\(name) is a \(row.kind ?? "shell") session — Fine tabs hold Claude and Codex"))
+                    completion(.error("\(name) is a \(row.kind ?? "shell") session — Fine tabs hold Claude, Codex and agy"))
                     return
                 }
             }

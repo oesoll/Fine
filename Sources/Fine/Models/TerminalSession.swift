@@ -63,6 +63,10 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     private var reconnecting = false
     /// 세션이 사라졌을 때(sm 기록이 없음) 같은 대화로 다시 띄우는 데 쓰는 환경.
     private var heldEnvironment: [String: String] = [:]
+    /// 이 탭이 갈음하는 sm 세션(같은 대화를 다른 모델로 다시 띄울 때). 그 세션이 끝난 뒤에 띄운다 — 옛 에이전트가
+    /// 살아 있으면 agy는 같은 대화의 재개를 peer가 거부한다(12/09 재현: stop과 spawn이 겹치면
+    /// "this agy conversation already has a live peer owner"로 새 탭이 뜨지 못했다).
+    var replacesHeldSession: String?
     /// 명령 셸에서 돌던 하니스(ShellAgentWatch). 셸이 사라졌다 새 셸로 뜨면 그 안에서 이 대화를 다시 연다.
     private(set) var shellAgent: ShellAgent?
     private var shellWatchTimer: Timer?
@@ -319,8 +323,11 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             if isVisible { raiseHeld() }
             return
         }
+        let replaced = replacesHeldSession
+        replacesHeldSession = nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var failure: String?
+            if let replaced { SmSessionBridge.stopNow(replaced) }
             do { try SmSessionBridge.run(spawn, environment: environment, executable: executable) }
             catch { failure = String(describing: error) }
             DispatchQueue.main.async {
@@ -441,15 +448,14 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         heldAttached = true
         let generation = UUID()
         raiseGeneration = generation
-        let attach = GhosttyTerminalView.Launch(command: SmSessionBridge.attachCommand(name, executable: executable),
-                                                workingDirectory: QuickSessionPolicy.ensureWorkingDirectory())
         if view.stage.hasFrame {
+            let (attach, lease) = heldLaunch(name, executable: executable, view: view)
             let mayBeAsleep = loweredAt.map { Date().timeIntervalSince($0) > 60 * 60 } ?? false
             let resting = view.stage.isCovered && view.stage.look != .clear
             if !resting { reconnecting = false }
             if !reconnecting { view.stage.caption = nil }
             connect(view, name: name, attach: attach, covered: true,
-                    look: mayBeAsleep || resting ? .waking : .clear, generation: generation)
+                    look: mayBeAsleep || resting ? .waking : .clear, generation: generation, lease: lease)
             return
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -463,18 +469,39 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                     return
                 }
                 if let screen { view.rest(replaying: screen) }
+                let (attach, lease) = self.heldLaunch(name, executable: executable, view: view)
                 self.connect(view, name: name, attach: attach, covered: screen != nil, look: .waking,
-                             generation: generation)
+                             generation: generation, lease: lease)
             }
         }
     }
 
+    /// sm 세션을 보는 표면의 실행 방법. 이 맥에서 깨어 있는 세션이면 PTY를 빌려 표면이 직접 읽고 쓰고
+    /// (HoldLease, 시험 기능), 아니면 `sm-session attach`가 깨우고 중계한다.
+    private func heldLaunch(_ name: String, executable: String,
+                            view: FineTerminalView) -> (GhosttyTerminalView.Launch, HoldLease?) {
+        let directory = QuickSessionPolicy.ensureWorkingDirectory()
+        if HoldLease.isEnabled, let socket = HoldLease.socketPath(for: name),
+           let lease = HoldLease.borrow(socket: socket, size: view.gridSize) {
+            let adopted = GhosttyTerminalView.AdoptedPTY(master: lease.master, tee: lease.tee, screenFile: lease.screenFile)
+            return (.init(command: nil, workingDirectory: directory, adopted: adopted), lease)
+        }
+        return (.init(command: SmSessionBridge.attachCommand(name, executable: executable), workingDirectory: directory), nil)
+    }
+
     private func connect(_ view: FineTerminalView, name: String, attach: GhosttyTerminalView.Launch, covered: Bool,
-                         look: GhosttySessionStage.Look, generation: UUID) {
-        if view.start(attach, covered: covered).failedToStart {
+                         look: GhosttySessionStage.Look, generation: UUID, lease: HoldLease? = nil) {
+        let live = view.start(attach, covered: covered)
+        if live.failedToStart {
+            lease?.abandon()
             heldAttached = false
             startError = "터미널 시작 실패: libghostty 표면을 만들지 못했습니다"
             return
+        }
+        if let lease {
+            // 표면이 PTY를 놓으면(가려짐·멈춤) 돌려주고, 표면을 풀면 사본 소켓까지 닫는다.
+            live.onPTYReleased = { lease.returnPTY() }
+            live.onSurfaceFreed = { lease.close() }
         }
         if covered { view.stage.setLook(look) }
         view.stage.onReveal = { [weak self, weak view] in
@@ -742,14 +769,16 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             let resolvedID: String?
             // sm 세션이면 에이전트가 이 탭의 프로세스 그룹 밖(holder 아래)에 있다. sm이 아는 대화 id를 쓴다.
             // OpenCode·omp는 셸 세션이라 sm이 대화 id를 모른다 — 그 둘은 아래의 저장소 기반 찾기를 그대로 쓴다.
+            // agy는 agy 종류 세션(agy-tui)이면 sm이 안다: 그 아래 `agy acp`는 대화 .db를 열어 두지 않아 lsof로는
+            // 못 찾는다(12/09 확인). 셸 세션에 실린 순정 agy(옛 탭)는 sm이 모르므로 lsof로 찾는다.
             // 원격 세션(NAME@HOST)은 이 맥의 ls에 없다 — 묻지 않는다.
-            let heldSession = (harness == .claude || harness == .codex) && heldName?.contains("@") != true
+            let heldSession = (harness == .claude || harness == .codex || harness == .agy) && heldName?.contains("@") != true
                 ? heldName.flatMap { SmSessionBridge.row(named: $0)?.session } : nil
             let activeCodexID = harness == .codex
                 ? (heldName != nil ? heldSession : CodexSessionResolver.sessionId(processIdentifier: processIdentifier))
                 : nil
             let activeAgyID = harness == .agy
-                ? AgySessionResolver.conversationID(heldName: heldName, processIdentifier: processIdentifier)
+                ? heldSession ?? AgySessionResolver.conversationID(heldName: heldName, processIdentifier: processIdentifier)
                 : nil
             if heldName != nil, harness == .claude {
                 resolvedID = heldSession ?? knownID

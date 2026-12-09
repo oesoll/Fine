@@ -23,6 +23,15 @@ enum SmSessionBridge {
 
     static var isAvailable: Bool { executable != nil }
 
+    /// agy-tui(seol/agy-tui)가 세션 층 옆에 깔려 있는지. 있으면 Fine의 agy 탭은 sm의 agy 종류로 띄워
+    /// peer_agy가 agy-tui를 exec한다 — sm·peer로 띄운 agy와 같은 화면, 같은 peer 끝점(`peer say`가 닿는다).
+    /// 없으면 그 종류는 줄 단위 텍스트 클라이언트라, 순정 agy를 셸 세션에 싣는 옛 길로 간다.
+    static var hasAgyTUI: Bool {
+        guard let executable else { return false }
+        let tui = ((executable as NSString).deletingLastPathComponent as NSString).appendingPathComponent("agy-tui")
+        return FileManager.default.isExecutableFile(atPath: tui)
+    }
+
     private static var cachedSmCLI: String??
 
     /// SpaceManager 앱의 CLI(`sm reveal`). sm 쪽으로 옮길 때 그 세션을 sm 화면 앞으로 부른다.
@@ -68,7 +77,8 @@ enum SmSessionBridge {
         configuration: QuickSessionConfiguration,
         workingDirectory: String,
         path: String,
-        usesWrapper: Bool = QuickSessionPolicy.usesCcvWrapper
+        usesWrapper: Bool = QuickSessionPolicy.usesCcvWrapper,
+        agyTUI: Bool = hasAgyTUI
     ) -> Spawn? {
         var env = QuickSessionPolicy.environment(for: launch, configuration: configuration)
             .merging(tabEnvironment(tabID: tabID, path: path)) { $1 }
@@ -100,8 +110,20 @@ enum SmSessionBridge {
                 if case .initialPrompt(let prompt) = launch { args += ["--", prompt] }
             }
             return Spawn(name: name, kind: "codex", cwd: workingDirectory, env: env, args: args)
+        case .agy where agyTUI:
+            // 인자는 `peer run agy`의 것뿐이다. 권한 건너뛰기는 Fine이 순정 agy에 주던 그대로 적는다(sm도 기본으로
+            // 붙이지만 탭이 무엇으로 뜨는지 여기서 읽히게). "마지막 대화"는 resolvingLatest가 이미 대화 ID로 바꿔 두고,
+            // 못 찾았으면 이을 대화가 없다는 뜻이라 빈 대화로 연다 — peer run agy에는 --continue가 없다.
+            var args = ["--dangerously-skip-permissions"]
+            if model { args += ["-m", configuration.modelID] }
+            switch launch {
+            case .resume(let id): args += ["--conversation", id]
+            case .initialPrompt(let prompt): args += ["--", prompt]   // "-"로 시작하는 프롬프트가 옵션으로 읽히지 않게
+            case .blank, .resumeLatest: break
+            }
+            return Spawn(name: name, kind: "agy", cwd: workingDirectory, env: env, args: args)
         case .opencode, .omp, .agy:
-            // sm 세션 종류에 없는 엔진은 셸 세션에 Fine의 명령을 싣는다. -i: 제공자 키가 ~/.zshrc에 있다.
+            // sm 세션 종류에 없는 엔진(agy-tui가 없는 agy 포함)은 셸 세션에 Fine의 명령을 싣는다. -i: 제공자 키가 ~/.zshrc에 있다.
             let command = QuickSessionPolicy.launchCommand(for: launch, configuration: configuration)
             return Spawn(name: name, kind: "shell", cwd: workingDirectory, env: env, args: ["-i", "-c", command])
         }
@@ -499,13 +521,19 @@ enum SmSessionBridge {
         }
     }
 
-    /// 보이지 않는 탭의 화면 글(`fine read`) — 그 탭은 붙어 있지 않다.
+    /// 보이지 않는 탭의 화면 글(`fine read`) — 그 탭은 붙어 있지 않다. `sm tail`은 이제 대화의 끝을 주므로
+    /// 화면은 `--screen`으로 청하고, 그 옵션을 모르는 옛 세션 층이면 예전 호출로 떨어진다.
     static func tail(_ name: String, lines: Int) -> String? {
-        guard let executable,
-              let result = try? invoke(executable, ["tail", name, "--lines", String(lines)],
-                                       environment: ProcessInfo.processInfo.environment, timeout: 10),
-              result.status == 0 else { return nil }
-        return result.output
+        guard let executable else { return nil }
+        let environment = ProcessInfo.processInfo.environment
+        for extra in [["--screen"], []] {
+            if let result = try? invoke(executable, ["tail", name, "--lines", String(lines)] + extra,
+                                        environment: environment, timeout: 10),
+               result.status == 0 {
+                return result.output
+            }
+        }
+        return nil
     }
 
     /// 세션의 입력에 바이트를 넣는다(`fine send`·`fine keys`). 한 번의 `sm-session input` 호출로
@@ -543,10 +571,13 @@ enum SmSessionBridge {
 
     /// 에이전트를 실제로 끝낸다(탭을 닫을 때). 기다리지 않는다.
     static func stop(_ name: String) {
+        DispatchQueue.global(qos: .utility).async { stopNow(name) }
+    }
+
+    /// 세션이 끝날 때까지 기다리는 stop(약 1초). 블로킹 — 메인 스레드에서 부르지 않는다. 이미 끝났으면 바로 돌아온다.
+    static func stopNow(_ name: String) {
         guard let executable else { return }
-        DispatchQueue.global(qos: .utility).async {
-            _ = try? invoke(executable, ["stop", name], environment: ProcessInfo.processInfo.environment, timeout: 20)
-        }
+        _ = try? invoke(executable, ["stop", name], environment: ProcessInfo.processInfo.environment, timeout: 20)
     }
 
     struct Row: Equatable {

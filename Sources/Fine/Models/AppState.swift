@@ -184,6 +184,9 @@ final class AppState: ObservableObject {
             configurationStorage: configurationStorage
         )
         bindPersistence(replacement)
+        // agy만: 옛 세션이 살아 있으면 peer가 같은 대화 재개를 거부한다. Claude·Codex는 기다리지 않는다
+        // (Claude의 sm stop은 9초 걸렸다, 12/09).
+        replacement.replacesHeldSession = session.configuration.harness == .agy ? session.smSessionName : nil
         let wasSelected = selectedSession === session
         session.cleanup(force: true)
         sessions[index] = replacement

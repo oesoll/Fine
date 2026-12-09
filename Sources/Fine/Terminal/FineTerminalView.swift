@@ -32,6 +32,8 @@ final class FineTerminalView: NSView {
     let stage = GhosttySessionStage()
     /// 지금 키와 쓰기를 받는(또는 걷히면 받을) 표면.
     var surface: GhosttyTerminalView? { stage.live }
+    /// 지금 보이는 화면(살아 있는 표면, 없으면 멈춘 그림)의 칸·줄. 처음 붙을 때는 nil.
+    var gridSize: (columns: UInt16, rows: UInt16)? { (stage.live ?? stage.scene)?.gridSize }
     private let clip = FlippedView()
     private let statusRail: TerminalStatusRail
     private var palette: TerminalPalette

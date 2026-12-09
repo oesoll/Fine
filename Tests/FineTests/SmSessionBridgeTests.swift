@@ -77,6 +77,35 @@ final class SmSessionBridgeTests: XCTestCase {
         XCTAssertNotNil(opencode.env["FINE_OPENCODE"])
     }
 
+    /// agy-tui가 깔린 맥의 agy 탭은 sm의 agy 종류다(peer_agy가 agy-tui를 띄운다). 인자는 peer run agy의 문법만 쓴다.
+    func testAgyTabSpawnsAgyTUIThroughSmAgyKind() throws {
+        let plain = QuickSessionConfiguration.defaultConfiguration(for: .agy)
+        let chosen = QuickSessionConfiguration(harness: .agy, modelID: "gemini-4-neon-high", effort: .high, proxyEnabled: false)
+        func spawn(_ launch: QuickLaunch, _ configuration: QuickSessionConfiguration) throws -> SmSessionBridge.Spawn {
+            try XCTUnwrap(SmSessionBridge.spawn(name: "fine-1a2b3c4d", tabID: tab, launch: launch, configuration: configuration,
+                                                workingDirectory: "/tmp", path: "", agyTUI: true))
+        }
+        let blank = try spawn(.blank, plain)
+        XCTAssertEqual(blank.kind, "agy")
+        XCTAssertEqual(blank.args, ["--dangerously-skip-permissions"])
+        XCTAssertEqual(blank.env["FINE_TAB_ID"], tab.uuidString.lowercased())
+        XCTAssertEqual(try spawn(.initialPrompt("-안녕"), chosen).args,
+                       ["--dangerously-skip-permissions", "-m", "gemini-4-neon-high", "--", "-안녕"])
+        let id = "8b436942-6b42-4243-bb5f-63f3a9d16f49"
+        XCTAssertEqual(try spawn(.resume(sessionId: id), chosen).args,
+                       ["--dangerously-skip-permissions", "-m", "gemini-4-neon-high", "--conversation", id])
+        // 못 찾은 "마지막 대화"는 빈 대화다. nil이면 순정 agy로 직접 떠 버린다.
+        XCTAssertEqual(try spawn(.resumeLatest, plain).args, ["--dangerously-skip-permissions"])
+        XCTAssertEqual(try spawn(.resume(sessionId: id), plain).arguments.drop { $0 != "--" }.dropFirst().first,
+                       "--dangerously-skip-permissions")
+
+        // agy-tui가 없으면 그 종류는 텍스트 클라이언트라, 순정 agy를 셸 세션에 싣는다.
+        let stock = try XCTUnwrap(SmSessionBridge.spawn(name: "n", tabID: tab, launch: .blank, configuration: plain,
+                                                        workingDirectory: "/tmp", path: "", agyTUI: false))
+        XCTAssertEqual(stock.kind, "shell")
+        XCTAssertTrue(stock.args[2].contains("$FINE_AGY"))
+    }
+
     func testNamedLookupWorksWithCurrentAndOlderSessionLayers() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

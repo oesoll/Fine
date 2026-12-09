@@ -229,7 +229,8 @@ final class QuickSessionTitleTests: XCTestCase {
     }
 
     func testSelectedSessionTitleChangeInvalidatesAppState() {
-        let state = AppState()
+        let state = AppState(storage: WindowStateStorage(stateFile: FileManager.default.temporaryDirectory
+            .appendingPathComponent("fine-window-state-\(UUID().uuidString).json")))   // ~/.fine를 건드리지 않게
         let session = TerminalSession()
         state.selectedSession = session
         let invalidated = expectation(description: "AppState forwards selected title")

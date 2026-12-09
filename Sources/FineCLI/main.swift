@@ -323,7 +323,7 @@ do {
         }
         command = "tab.handoff"; args["tab"] = tab
     case ("attach", _):
-        guard let name = sub else { throw CLIError(message: "usage: fine attach <NAME[@HOST]> [--harness claude|codex]") }
+        guard let name = sub else { throw CLIError(message: "usage: fine attach <NAME[@HOST]> [--harness claude|codex|agy]") }
         command = "tab.attach"; args["name"] = name
         if let harness = flags["harness"] { args["harness"] = harness }
         // Fine 탭 안의 에이전트가 부르면 자기 탭 아래로 붙인다(fine new와 같다). --top이면 묶지 않는다.
