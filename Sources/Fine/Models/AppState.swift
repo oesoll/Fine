@@ -87,13 +87,16 @@ final class AppState: ObservableObject {
 
     var windowTitle: String { selectedSession?.name ?? "Fine" }
 
+    /// `select: false` (fine new --no-focus): the tab opens behind the one shown, which stays in front.
+    @discardableResult
     func addSession(
         initialPrompt: String? = nil,
         resumeSessionId: String? = nil,
         configuration: QuickSessionConfiguration = .default,
         startImmediately: Bool = true,
-        parentID: UUID? = nil
-    ) {
+        parentID: UUID? = nil,
+        select: Bool = true
+    ) -> TerminalSession {
         let launch: QuickLaunch
         if let resumeSessionId, QuickSessionIdentifier.isValid(resumeSessionId, for: configuration.harness) {
             launch = .resume(sessionId: resumeSessionId)
@@ -109,15 +112,18 @@ final class AppState: ObservableObject {
             configuration: configuration,
             configurationStorage: configurationStorage
         )
-        appendSession(session, parentID: parentID, startImmediately: startImmediately)
+        appendSession(session, parentID: parentID, startImmediately: startImmediately, select: select)
+        return session
     }
 
-    func addShell(parentID: UUID? = nil, startImmediately: Bool = true) {
+    @discardableResult
+    func addShell(parentID: UUID? = nil, startImmediately: Bool = true, select: Bool = true) -> TerminalSession {
         let shell = TerminalSession(name: "명령 셸", isShell: true, configurationStorage: configurationStorage)
-        appendSession(shell, parentID: parentID, startImmediately: startImmediately)
+        appendSession(shell, parentID: parentID, startImmediately: startImmediately, select: select)
+        return shell
     }
 
-    private func appendSession(_ session: TerminalSession, parentID: UUID?, startImmediately: Bool) {
+    private func appendSession(_ session: TerminalSession, parentID: UUID?, startImmediately: Bool, select: Bool) {
         bindPersistence(session)
         sessions.append(session)
         // 에이전트가 자기 탭에서 띄운 탭이면 그 아래로 묶는다.
@@ -125,7 +131,7 @@ final class AppState: ObservableObject {
             session.parentID = root
             normalizeGroups()
         }
-        selectSession(session)
+        if select { selectSession(session) } else { persistWindowState() }
         if startImmediately { session.startImmediately() }
     }
 
@@ -204,9 +210,9 @@ final class AppState: ObservableObject {
     /// 이 탭을 닫으면 Fine 탭의 규칙대로 그 세션이 끝난다. `parentID`: 그 세션을 띄운 에이전트의 탭 —
     /// 인계받은 후임이 전임 탭 아래에 붙는다(`sm show`를 Fine 탭에서 부를 때, 11/12).
     @discardableResult
-    func attachSession(named name: String, harness: QuickHarness, parentID: UUID? = nil) -> TerminalSession {
+    func attachSession(named name: String, harness: QuickHarness, parentID: UUID? = nil, select: Bool = true) -> TerminalSession {
         if let existing = sessions.first(where: { $0.smSessionName == name }) {
-            selectSession(existing)
+            if select { selectSession(existing) }
             return existing
         }
         let session = TerminalSession(attaching: name, harness: harness, configurationStorage: configurationStorage)
@@ -216,7 +222,7 @@ final class AppState: ObservableObject {
             session.parentID = root
             normalizeGroups()
         }
-        selectSession(session)
+        if select { selectSession(session) }
         session.startImmediately()
         persistWindowState()
         return session

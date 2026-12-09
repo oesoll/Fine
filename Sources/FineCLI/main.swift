@@ -58,6 +58,7 @@ fine — Fine을 터미널에서 조작한다
   fine notifications [list|show|status|dismiss <id>|open <id>]
 
 옵션: --json (원본 JSON), -w/--window <index|id 접두사|front>, --no-focus
+--no-focus: 창을 앞으로 올리지 않고, new·shell·resume·attach는 보던 탭을 그대로 둔 채 새 탭을 뒤에 연다
 <win>은 index / id 접두사 / front, <tab>은 index / 이름 / session-id / id 접두사
 --model default 는 "기본 (터미널과 동일)"
 
@@ -114,7 +115,14 @@ func send(_ command: String, _ args: [String: Any]) throws -> [String: Any] {
     payload.withUnsafeBytes { raw in _ = write(fd, raw.baseAddress!, raw.count) }
     var data = Data(); var buf = [UInt8](repeating: 0, count: 65536)
     while true { let n = read(fd, &buf, buf.count); if n <= 0 { break }; data.append(buf, count: n); if data.last == UInt8(ascii: "\n") { break } }
-    guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw CLIError(message: "bad response") }
+    // Nothing back: Fine closed the connection without answering, which a Fine quitting or restarting does to every
+    // request still open. The bare "Unable to parse empty data" said nothing of that (12/09 sm feedback).
+    guard !String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        throw CLIError(message: "Fine closed the connection without answering \(command): it quit or restarted while the request ran, or failed handling it. Run it again; fine ping shows whether Fine is up.")
+    }
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        throw CLIError(message: "Fine's answer to \(command) is not JSON: \(String(decoding: data.prefix(200), as: UTF8.self))")
+    }
     if obj["ok"] as? Bool != true { throw CLIError(message: obj["error"] as? String ?? "unknown error") }
     return obj
 }

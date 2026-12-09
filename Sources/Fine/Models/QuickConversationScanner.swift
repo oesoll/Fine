@@ -140,9 +140,11 @@ final class QuickConversationScanner: ObservableObject {
         }
     }
 
-    static func scan(directory: URL, sessionStore: HarnessSessionStore? = nil, workingDirectory: String = QuickSessionPolicy.workingDirectory) -> [QuickConversation] {
+    /// `limit`: the newest Claude transcripts to read (each one is parsed); the session store's rows come on top.
+    static func scan(directory: URL, sessionStore: HarnessSessionStore? = nil, workingDirectory: String = QuickSessionPolicy.workingDirectory,
+                     limit: Int = .max) -> [QuickConversation] {
         var index = TranscriptTitleIndex()
-        let result = scanClaude(directory: directory, limit: Int.max, tracked: [], index: &index)
+        let result = scanClaude(directory: directory, limit: limit, tracked: [], index: &index)
         return merged(result.rows, sessionStore?.recentConversations(workingDirectory: workingDirectory) ?? [])
     }
 

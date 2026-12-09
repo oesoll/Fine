@@ -376,7 +376,9 @@ enum ControlCommands {
             // 있어 `-n 200` 같은 요청을 못 채우므로, CLI는 유틸리티 큐에서 별도 스캔한다.
             DispatchQueue.global(qos: .utility).async {
                 let dir = QuickConversationScanner.defaultTranscriptsDirectory()
-                let rows = QuickConversationScanner.scan(directory: dir, sessionStore: .local)
+                // Only as many Claude transcripts as the answer can show: reading all of them took 17 s (12/09).
+                let rows = QuickConversationScanner.scan(directory: dir, sessionStore: .local,
+                                                         limit: harness == nil || harness == .claude ? limit : 0)
                     .filter { harness == nil || $0.harness == harness }
                     .prefix(limit)
                     .map(describe)
@@ -406,14 +408,18 @@ enum ControlCommands {
         case "session.new", "session.shell", "session.resume":
             let run: (WindowEntry, Int) -> Void = { entry, windowIndex in
                 do {
+                    // --no-focus leaves both the window and the tab it shows as they are: the new tab opens behind.
+                    // It used to raise no window but still switch the view to the new tab (12/09 sm feedback).
+                    let focusing = r.bool("focus") ?? true
+                    let session: TerminalSession
                     if r.command == "session.shell" {
                         // 부르는 탭이 같은 창에 있으면 그 아래로 묶는다(session.new와 같다).
                         let parent = r.string("parent").flatMap { UUID(uuidString: $0) }
                             .flatMap { id in entry.state.sessions.contains { $0.id == id } ? id : nil }
-                        entry.state.addShell(parentID: parent)
+                        session = entry.state.addShell(parentID: parent, select: focusing)
                     } else if r.command == "session.resume" {
                         guard let id = r.string("id"), !id.isEmpty else { throw fail("id required") }
-                        try resume(id: id, harnessRaw: r.string("harness"), in: entry)
+                        session = try resume(id: id, harnessRaw: r.string("harness"), in: entry, select: focusing)
                     } else {
                         let rawConfiguration = try ControlArguments.configuration(
                             base: QuickComposerPreferences.load(),
@@ -431,11 +437,10 @@ enum ControlCommands {
                         // 부르는 탭이 같은 창에 있으면 그 아래로 묶는다.
                         let parent = r.string("parent").flatMap { UUID(uuidString: $0) }
                             .flatMap { id in entry.state.sessions.contains { $0.id == id } ? id : nil }
-                        entry.state.addSession(initialPrompt: r.string("prompt"), configuration: configuration,
-                                               parentID: parent)
+                        session = entry.state.addSession(initialPrompt: r.string("prompt"), configuration: configuration,
+                                                         parentID: parent, select: focusing)
                     }
-                    if r.bool("focus") ?? true { focus(entry) }
-                    guard let session = entry.state.selectedSession else { throw fail("session not created") }
+                    if focusing { focus(entry) }
                     completion(.ok(describe(session, index: index(of: session, in: entry), in: entry, windowIndex: windowIndex)))
                 } catch let error as CommandError {
                     completion(.error(error.message))
@@ -492,7 +497,8 @@ enum ControlCommands {
                 let parent = r.string("parent").flatMap { UUID(uuidString: $0) }
                 let run: (WindowEntry, Int) -> Void = { entry, windowIndex in
                     let owner = parent.flatMap { id in entry.state.sessions.contains { $0.id == id } ? id : nil }
-                    let session = entry.state.attachSession(named: name, harness: harness, parentID: owner)
+                    let session = entry.state.attachSession(named: name, harness: harness, parentID: owner,
+                                                            select: r.bool("focus") ?? true)
                     if r.bool("focus") ?? true { focus(entry) }
                     completion(.ok(describe(session, index: index(of: session, in: entry), in: entry,
                                             windowIndex: windowIndex)))
@@ -514,10 +520,10 @@ enum ControlCommands {
         }
     }
 
-    private static func resume(id: String, harnessRaw: String?, in entry: WindowEntry) throws {
+    private static func resume(id: String, harnessRaw: String?, in entry: WindowEntry, select: Bool) throws -> TerminalSession {
         if let existing = entry.state.sessions.first(where: { $0.matchesConversation(sessionId: id) }) {
-            entry.state.selectSession(existing)
-            return
+            if select { entry.state.selectSession(existing) }
+            return existing
         }
         let saved = QuickSessionConfigurationStorage.shared.configuration(for: id)
         let harness: QuickHarness
@@ -536,12 +542,13 @@ enum ControlCommands {
             throw fail("\(id) is not a valid \(harness.title) session id")
         }
         let configuration = (saved?.harness == harness ? saved : nil) ?? .defaultConfiguration(for: harness)
-        entry.state.addSession(resumeSessionId: id, configuration: configuration)
+        let session = entry.state.addSession(resumeSessionId: id, configuration: configuration, select: select)
         // Claude 제목은 창의 스캐너가 이미 읽어 둔 ai-title에서, 나머지는 하네스 스토어에서.
         if let title = QuickConversationScanner.shared.aiTitlesBySessionId[id]
             ?? HarnessSessionStore.local.metadata(harness: harness, sessionID: id)?.title {
-            entry.state.selectedSession?.name = title
+            session.name = title
         }
+        return session
     }
 
     private static func openWindow(completion: @escaping (WindowEntry?) -> Void) {
