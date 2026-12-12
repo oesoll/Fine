@@ -218,6 +218,21 @@ final class TabMessagingTests: XCTestCase {
         XCTAssertTrue(fake.said.isEmpty)
     }
 
+    /// restart·tab close 같은 명령도 read와 같은 `fine:` 주소를 받는다. 두 탭에 맞는 접두사는 아무 탭이나 고르지 않는다.
+    func testCommandsTakeTheSameAddressAsRead() throws {
+        let fine = messenger(MessageSender())
+        XCTAssertEqual(try fine.commandTab("fine:9F000000"), elsewhere.id)
+        XCTAssertEqual(try fine.commandTab("fine:" + elsewhere.id.uppercased()), elsewhere.id)
+        XCTAssertEqual(try fine.commandTab("worker"), "worker")
+        XCTAssertEqual(try fine.commandTab("작업: 정리"), "작업: 정리")
+        XCTAssertThrowsError(try fine.commandTab("fine:1a2b3c4d")) {
+            XCTAssertTrue(self.message(of: $0).contains("ambiguous"))
+        }
+        XCTAssertThrowsError(try fine.commandTab("fine:ffff")) {
+            XCTAssertTrue(self.message(of: $0).contains("no Fine tab starts with"))
+        }
+    }
+
     func testMessageNeedsAReplyAddress() throws {
         let human = messenger(MessageSender())
         _ = try human.read(worker, lines: 5)

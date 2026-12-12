@@ -219,6 +219,13 @@ struct TabMessenger {
         return try FineTab(rpc("tab.info", ["tab": query]))
     }
 
+    /// 앱이 바로 받는 명령(restart·tab close·rename…)에 넘길 탭. `fine:` 주소는 앱이 모르므로 여기서 ID로 바꾼다 —
+    /// read는 받는 주소를 restart는 "tab not found"로 거절했다(12/11 sm feedback).
+    func commandTab(_ raw: String) throws -> String {
+        guard raw.lowercased().hasPrefix("fine:") else { return raw }
+        return try tab(String(raw.dropFirst(5)), address: true).id
+    }
+
     func read(_ target: FineTab, lines: Int) throws -> String {
         guard (1...10000).contains(lines) else { throw CLIError(message: "lines must be between 1 and 10000") }
         let result = try rpc("tab.read", ["tab": target.id, "lines": lines])

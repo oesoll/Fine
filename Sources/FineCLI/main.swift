@@ -352,6 +352,7 @@ do {
     case ("state", _): command = "state.dump"
     default: throw CLIError(message: "unknown command: \(positional.joined(separator: " "))\n\n\(usage)")
     }
+    if let tab = args["tab"] as? String { args["tab"] = try messenger().commandTab(tab) }
     let response = try send(command, args)
     let result = response["result"] ?? NSNull()
     if wantJSON {
