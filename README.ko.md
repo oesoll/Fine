@@ -1,64 +1,29 @@
-<div align="center">
-
-<img src="Assets/fine-1024.png" width="96" alt="">
-
 # Fine
-
-**쓰던 코딩 에이전트를 한 창에 모아두는 맥 앱.**
 
 [English](README.md) · 한국어 · [日本語](README.ja.md) · [中文](README.zh.md)
 
-<a href="https://github.com/oesoll/Fine/raw/refs/heads/main/Assets/fine-demo.mp4">
-  <img src="Assets/fine-demo.gif" width="720" alt="">
-</a>
+Claude Code에서 수정하던 코드와 Codex에 맡긴 검토를 맥의 한 사이드바에서 오갈 수 있습니다. 설치해 둔 CLI의 계정과 대화 기록을 그대로 씁니다.
 
-<sub>눌러서 데모 보기</sub>
-
-</div>
-
----
-
-## 하는 일
-
-Claude Code, Codex, OpenCode, omp는 각자 자기 터미널에서 돕니다. Fine은 이것들을
-한 창에 모아, 나갔다가 다시 돌아올 수 있는 대화로 다룹니다.
-
-감싸거나 새로 만든 게 아닙니다. 어느 대화든 터미널에서 돌던 그 에이전트 그대로고,
-쌓아둔 기록도 그대로입니다.
-
-에이전트 없이 터미널만 쓰려면 입력창 아래 **명령 셸**을 누르거나, 사이드바의
-**새 대화**를 길게 누르세요. 한 번 클릭하면 기존처럼 대화 작성 화면으로 갑니다.
-CLI에서는 `fine shell`입니다. 셸은 홈 디렉터리에서 시작합니다. sm이 있으면 셸도
-sm 세션이라, Fine을 껐다 켜도 그 셸과 안에서 돌던 것이 그대로 붙습니다. 맥을 다시
-켜는 등으로 셸 자체가 사라졌으면 새 셸을 열고, 그 안에서 돌던 Claude·Codex·agy
-대화를 다시 엽니다.
-
-## 왜 만들었나
-
-에이전트가 넷이면 터미널도 넷인데, 어느 대화가 무슨 일이었는지 기억하는 곳은
-없습니다. Fine이 그걸 들고 있습니다. 무엇을 하던 중이었는지, 어떤 에이전트였는지,
-어디까지 갔는지. 그리고 멈춘 자리에서 다시 엽니다.
-
-시작할 때 에이전트와 모델을 직접 고르거나, 질문이 얼마나 어려운지 보고 Fine이
-고르게 둘 수 있습니다.
+![왼쪽에는 두 대화가, 오른쪽에는 선택한 대화의 변경 사항이 보입니다.](media/sidebar.png)
 
 ## 설치
+
+Apple Silicon 맥, macOS 26 이상이 필요합니다. [seol](https://github.com/oesoll/seol#install)을 설치하면 앱과 CLI가 함께 들어옵니다. Fine만 설치하려면 Xcode와 macOS 26 SDK로 빌드하세요.
 
 ```sh
 git clone https://github.com/oesoll/Fine.git
 cd Fine
 ./scripts/package-app.sh release
 ditto .build/Fine.app /Applications/Fine.app
+mkdir -p ~/.local/bin
+install -m 755 .build/release/fine-cli ~/.local/bin/fine
 ```
 
-Apple Silicon 맥, macOS 26 이상에서 돌아갑니다. 처음 빌드할 때 터미널 엔진(약 35MB)을 내려받습니다.
+`~/.local/bin`을 `PATH`에 추가하고 원하는 CLI에 로그인하세요. Claude Code와 `agy`는 승인 요청을 건너뛰고, Codex는 승인과 샌드박스가 해제된 상태로 실행됩니다. 직접 옵션을 정하려면 `fine shell`에서 실행하세요.
 
-쓰던 에이전트만 있으면 됩니다. 깔려 있는 걸 Fine이 알아서 찾습니다.
+seol이 관리하는 세션은 앱을 종료해도 계속 실행됩니다. **Fine에서 탭을 닫으면 해당 세션도 종료됩니다.** [SpaceManager](https://github.com/oesoll/SpaceManager)에서 에이전트 패널만 닫는 것과 다릅니다. seol 없이 실행한 프로세스는 앱을 종료하면 끝납니다.
 
-## 설정
-
-설정창도 로그인도 없습니다. 계정은 에이전트들이 각자 들고 있으니까요. 대신
-명령줄이 있습니다.
+## CLI
 
 ```sh
 fine doctor            # 뭐가 준비됐고 뭐가 빠졌는지, 그리고 채우는 방법
@@ -67,7 +32,8 @@ fine tabs              # 지금 뭐가 열려 있는지
 fine find zeb 브라우저 만든 세션   # 최근 대화에서 Haiku가 골라 다시 엽니다 (홈에서 ⌘F)
 ```
 
-사람이 읽어도 되고 코딩 에이전트가 그대로 실행해도 됩니다.
-에이전트가 따라갈 절차는 [`skills/fine-setup`](skills/fine-setup/SKILL.md)에 있습니다.
+홈에서 ⌘F를 누르거나 `fine find`를 실행하면 검색어와 최근 대화 일부를 Claude Code를 통해 Haiku에 보냅니다. 사이드바에서 직접 선택할 수도 있습니다.
 
-<div align="center"><sub>MIT</sub></div>
+[Fine CLI](skills/fine-setup/SKILL.md) · [GhosttyTerminal](https://github.com/oesoll/GhosttyTerminal) · [ascii.rest](https://github.com/bas3line/ascii) (bas3line) · [Lobe Icons](https://github.com/lobehub/lobe-icons)
+
+[MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

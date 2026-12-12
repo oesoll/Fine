@@ -1,54 +1,29 @@
-<div align="center">
-
-<img src="Assets/fine-1024.png" width="96" alt="">
-
 # Fine
-
-**把你在用的编程智能体收进一个 Mac 窗口。**
 
 [English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · 中文
 
-<a href="https://github.com/oesoll/Fine/raw/refs/heads/main/Assets/fine-demo.mp4">
-  <img src="Assets/fine-demo.gif" width="720" alt="">
-</a>
+在 Mac 上，用同一个侧边栏切换 Claude Code 的修改和 Codex 的审查意见。Fine 沿用各个 CLI 的账号和对话记录。
 
-<sub>点击观看演示</sub>
-
-</div>
-
----
-
-## 它做什么
-
-Claude Code、Codex、OpenCode 和 omp 各自跑在自己的终端里。Fine 把它们收进一个
-窗口，当作随时可以离开、也随时可以回来的对话。
-
-没有包装，也没有重写。每个对话都是原来那个智能体，和在终端里一样运行，
-攒下的记录也照旧。
-
-## 为什么做它
-
-四个智能体就是四个终端窗口，而没有一处记得哪个对话是哪件事。Fine 替你记着：
-你当时在做什么、由哪个智能体在做、进行到了哪一步。然后从停下的地方重新打开。
-
-开始时可以自己挑智能体和模型，也可以让 Fine 看问题有多难来挑。
+![左侧列出两个对话，右侧显示选中对话中的代码改动。](media/sidebar.png)
 
 ## 安装
+
+需要 Apple 芯片的 Mac 和 macOS 26 或更高版本。[seol](https://github.com/oesoll/seol#install) 包含应用和命令行工具。如果只用 Fine，请使用 Xcode 和 macOS 26 SDK 构建。
 
 ```sh
 git clone https://github.com/oesoll/Fine.git
 cd Fine
 ./scripts/package-app.sh release
 ditto .build/Fine.app /Applications/Fine.app
+mkdir -p ~/.local/bin
+install -m 755 .build/release/fine-cli ~/.local/bin/fine
 ```
 
-需要搭载 Apple 芯片的 Mac,macOS 26 或更高版本。首次构建时会下载终端引擎(约 35 MB)。
+把 `~/.local/bin` 加入 `PATH`，并登录要使用的 CLI。Fine 启动 Claude Code 和 `agy` 时会跳过权限确认，启动 Codex 时会关闭审批和沙箱。要自行指定选项，请从 `fine shell` 启动。
 
-带上你想用的智能体就够了，装了哪些 Fine 会自己找到。
+退出应用后，seol 管理的会话仍在运行，但**关闭 Fine 标签页会结束对应的会话**。这与在 [SpaceManager](https://github.com/oesoll/SpaceManager) 中关闭智能体窗格不同。单独使用 Fine 时，退出应用也会结束进程。
 
-## 设置
-
-没有设置窗口，也没有登录 —— 账号本来就由各个智能体自己管。取而代之的是一条命令行。
+## CLI
 
 ```sh
 fine doctor            # 哪些已就绪、哪些还缺，以及怎么补上
@@ -57,7 +32,8 @@ fine tabs              # 现在开着什么
 fine find 做 zeb 浏览器的那次对话   # 由 Haiku 从最近的对话里挑出来重新打开（主页按 ⌘F）
 ```
 
-它既写给人读，也写给编程智能体直接执行。具体步骤见
-[`skills/fine-setup`](skills/fine-setup/SKILL.md)。
+在主页按 ⌘F 或运行 `fine find` 时，Fine 会通过 Claude Code 将搜索词和近期对话片段发送给 Haiku。也可以直接从侧边栏选择。
 
-<div align="center"><sub>MIT</sub></div>
+[Fine CLI](skills/fine-setup/SKILL.md) · [GhosttyTerminal](https://github.com/oesoll/GhosttyTerminal) · [ascii.rest](https://github.com/bas3line/ascii) (bas3line) · [Lobe Icons](https://github.com/lobehub/lobe-icons)
+
+[MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
