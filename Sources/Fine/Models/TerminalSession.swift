@@ -81,7 +81,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     var resumableSessionID: String? { sessionId }
     var currentLaunch: QuickLaunch {
-        if configuration.harness == .codex, let sessionId { return .resume(sessionId: sessionId) }
+        if [.codex, .freehand].contains(configuration.harness), let sessionId { return .resume(sessionId: sessionId) }
         return launch
     }
 
@@ -695,7 +695,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         titleCancellable = nil
         metadataGeneration = UUID()
         metadataRefreshInFlight = false
-        if configuration.harness == .codex, sessionId != nil {} else if case .resume = launch {} else if case .resumeLatest = launch, sessionId != nil {} else {
+        if [.codex, .freehand].contains(configuration.harness), sessionId != nil {} else if case .resume = launch {} else if case .resumeLatest = launch, sessionId != nil {} else {
             sessionId = nil
             if !isNameUserSet { name = initialName }
         }
@@ -729,7 +729,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             }
             if self.sessionId != nil {
                 // Claude, agy, opencode, omp do not switch sessions automatically; stop polling once resolved.
-                if self.configuration.harness != .codex {
+                if ![.codex, .freehand].contains(self.configuration.harness) {
                     timer.invalidate()
                     self.identityTimer = nil
                     return
@@ -772,7 +772,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             // agy는 agy 종류 세션(agy-tui)이면 sm이 안다: 그 아래 `agy acp`는 대화 .db를 열어 두지 않아 lsof로는
             // 못 찾는다(12/09 확인). 셸 세션에 실린 순정 agy(옛 탭)는 sm이 모르므로 lsof로 찾는다.
             // 원격 세션(NAME@HOST)은 이 맥의 ls에 없다 — 묻지 않는다.
-            let heldSession = (harness == .claude || harness == .codex || harness == .agy) && heldName?.contains("@") != true
+            let heldSession = (harness == .claude || harness == .codex || harness == .agy || harness == .freehand) && heldName?.contains("@") != true
                 ? heldName.flatMap { SmSessionBridge.row(named: $0)?.session } : nil
             let activeCodexID = harness == .codex
                 ? (heldName != nil ? heldSession : CodexSessionResolver.sessionId(processIdentifier: processIdentifier))
@@ -780,7 +780,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             let activeAgyID = harness == .agy
                 ? heldSession ?? AgySessionResolver.conversationID(heldName: heldName, processIdentifier: processIdentifier)
                 : nil
-            if heldName != nil, harness == .claude {
+            if heldName != nil, harness == .claude || harness == .freehand {
                 resolvedID = heldSession ?? knownID
             } else if let activeCodexID {
                 resolvedID = activeCodexID
@@ -801,7 +801,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                         workingDirectory: QuickSessionPolicy.workingDirectory,
                         initialPrompt: initialPrompt
                     )
-                case .agy:
+                case .agy, .freehand:
                     resolvedID = nil   // 위의 activeAgyID가 못 찾았으면 짐작하지 않는다
                 case .opencode:
                     resolvedID = store.newSessionID(
@@ -824,7 +824,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                 guard let self, self.metadataGeneration == generation else { return }
                 self.metadataRefreshInFlight = false
                 if let metadata {
-                    self.applyMetadata(metadata, confirmedCodexIdentity: activeCodexID ?? activeAgyID)
+                    self.applyMetadata(metadata, confirmedCodexIdentity: activeCodexID ?? activeAgyID ?? (harness == .freehand ? heldSession : nil))
                 }
             }
         }
@@ -832,7 +832,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     func applyMetadata(_ metadata: HarnessSessionMetadata, confirmedCodexIdentity: String? = nil) {
         // 프로세스가 지금 연 파일로 확인한 ID(Codex·agy)는 대화가 바뀌면 탭도 따라간다.
-        let confirmedSwitch = (configuration.harness == .codex || configuration.harness == .agy)
+        let confirmedSwitch = (configuration.harness == .codex || configuration.harness == .agy || configuration.harness == .freehand)
             && confirmedCodexIdentity == metadata.id
         guard sessionId == nil || sessionId == metadata.id || confirmedSwitch else { return }
         let identityChanged = sessionId != metadata.id

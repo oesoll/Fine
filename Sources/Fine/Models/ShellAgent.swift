@@ -113,7 +113,7 @@ enum ShellAgentWatch {
             words = ["agy", "--conversation", conversationID]
                 + kept(flags, alone: ["--dangerously-skip-permissions", "--sandbox"],
                        valued: ["--model", "--mode", "--effort", "--agent"])
-        case .opencode, .omp:
+        case .opencode, .omp, .freehand:
             return nil
         }
         return "cd -- \(TerminalSession.shellQuoted(directory)) && "
@@ -227,7 +227,7 @@ final class ShellAgentProbe: @unchecked Sendable {
             if let id, let process = candidates.last, let directory = ShellProcess.directory(process.pid) {
                 conversation = (id, directory, process)
             }
-        case .opencode, .omp:
+        case .opencode, .omp, .freehand:
             return nil
         }
         guard let conversation,

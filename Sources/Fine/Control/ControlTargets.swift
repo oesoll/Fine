@@ -67,6 +67,7 @@ enum ControlArgumentError: Error, Equatable {
 enum ControlArguments {
     static func harness(_ raw: String?) throws -> QuickHarness? {
         guard let raw, !raw.isEmpty else { return nil }
+        if raw.lowercased() == "fha" { return .freehand }
         guard let parsed = QuickHarness(rawValue: raw.lowercased()) else { throw ControlArgumentError.invalidHarness(raw) }
         return parsed
     }
@@ -87,7 +88,7 @@ enum ControlArguments {
         harness harnessRaw: String?,
         model: String?,
         effort effortRaw: String?,
-        proxy: Bool?
+        proxy: Bool?, account: String? = nil
     ) throws -> QuickSessionConfiguration {
         let harness = try self.harness(harnessRaw) ?? base.harness
         let start = harness == base.harness ? base : .defaultConfiguration(for: harness)
@@ -96,7 +97,7 @@ enum ControlArguments {
             harness: harness,
             modelID: modelID,
             effort: try self.effort(effortRaw) ?? start.effort,
-            proxyEnabled: proxy ?? start.proxyEnabled
+            proxyEnabled: proxy ?? start.proxyEnabled, account: account ?? start.account
         )
     }
 }

@@ -110,6 +110,9 @@ enum SmSessionBridge {
                 if case .initialPrompt(let prompt) = launch { args += ["--", prompt] }
             }
             return Spawn(name: name, kind: "codex", cwd: workingDirectory, env: env, args: args)
+        case .freehand:
+            return Spawn(name: name, kind: "freehand", cwd: workingDirectory, env: env,
+                         args: Freehand.arguments(launch, configuration))
         case .agy where agyTUI:
             // 인자는 `peer run agy`의 것뿐이다. 권한 건너뛰기는 Fine이 순정 agy에 주던 그대로 적는다(sm도 기본으로
             // 붙이지만 탭이 무엇으로 뜨는지 여기서 읽히게). "마지막 대화"는 resolvingLatest가 이미 대화 ID로 바꿔 두고,

@@ -14,8 +14,8 @@ fine — Fine을 터미널에서 조작한다
   fine window new                           새 창
   fine window focus|close <win>             창 앞으로/닫기
 
-  fine list [--harness H] [-n N]            최근 대화 (claude|codex|opencode|agy)
-  fine new [--harness H] [--model M] [--effort E] [--proxy] [--top] [prompt…]
+  fine list [--harness H] [-n N]            최근 대화 (claude|codex|freehand|opencode|agy)
+  fine new [--harness H] [--account ID] [--model M] [--effort E] [--proxy] [--top] [prompt…]
                                             새 대화 (지정 안 한 값은 컴포저의 현재 기본값)
   fine shell [--top]                        빈 셸 탭 (대화·모델 없음; read/send/keys로 다룬다, msg는 안 된다)
   fine resume <session-id> [--harness H]    대화 이어서 열기
@@ -236,7 +236,7 @@ while i < argv.count {
     case "--proxy": flags["proxy"] = "true"
     case "--top": flags["top"] = "true"
     case "--dry-run": flags["dry-run"] = "true"
-    case "--harness", "--model", "--effort", "-n", "--limit":
+    case "--harness", "--account", "--model", "--effort", "-n", "--limit":
         i += 1; flags[a.hasPrefix("--") ? String(a.dropFirst(2)) : "limit"] = i < argv.count ? argv[i] : ""
     case "-h", "--help", "help": print(usage); exit(0)
     default: positional.append(a)
@@ -289,6 +289,7 @@ do {
         command = "session.new"
         let prompt = Array(positional.dropFirst()).joined(separator: " ")
         if !prompt.isEmpty { args["prompt"] = prompt }
+        if let id = flags["account"] { args["account"] = id }
         modelFlags(); if flags["proxy"] != nil { args["proxy"] = true }
         // Fine 탭 안의 에이전트가 띄운 탭은 그 탭 아래 하위 탭으로 묶인다. --top이면 묶지 않는다.
         if flags["top"] == nil, let tab = ProcessInfo.processInfo.environment["FINE_TAB_ID"] { args["parent"] = tab }
@@ -323,7 +324,7 @@ do {
         }
         command = "tab.handoff"; args["tab"] = tab
     case ("attach", _):
-        guard let name = sub else { throw CLIError(message: "usage: fine attach <NAME[@HOST]> [--harness claude|codex|agy]") }
+        guard let name = sub else { throw CLIError(message: "usage: fine attach <NAME[@HOST]> [--harness claude|codex|freehand|agy]") }
         command = "tab.attach"; args["name"] = name
         if let harness = flags["harness"] { args["harness"] = harness }
         // Fine 탭 안의 에이전트가 부르면 자기 탭 아래로 붙인다(fine new와 같다). --top이면 묶지 않는다.

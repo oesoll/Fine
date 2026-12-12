@@ -18,6 +18,7 @@ enum QuickSessionPolicy {
         case .opencode: return "OpenCode 세션"
         case .omp: return "OMP 세션"
         case .agy: return "Antigravity 세션"
+        case .freehand: return "Freehand 세션"
         }
     }
 
@@ -131,6 +132,9 @@ enum QuickSessionPolicy {
             return opencodeLaunchCommand(for: launch, configuration: configuration)
         case .omp:
             return ompLaunchCommand(for: launch, configuration: configuration)
+        case .freehand:
+            let words = ["peer", "run", "freehand"] + Freehand.arguments(launch, configuration)
+            return "exec " + words.map(TerminalSession.shellQuoted).joined(separator: " ")
         case .agy:
             return agyLaunchCommand(for: launch, configuration: configuration)
         }

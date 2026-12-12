@@ -6,6 +6,7 @@ import Combine
 enum QuickHarness: String, CaseIterable, Identifiable, Codable, Sendable {
     case claude
     case codex
+    case freehand
     case opencode
     case omp
     case agy
@@ -16,6 +17,7 @@ enum QuickHarness: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .claude: return "Claude"
         case .codex: return "Codex"
+        case .freehand: return "Freehand"
         case .opencode: return "OpenCode"
         case .omp: return "OMP"
         case .agy: return "Antigravity"
@@ -139,6 +141,7 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
     let modelID: String
     let effort: QuickEffort
     let proxyEnabled: Bool
+    let account: String?
 
     /// Plain `ccv -y`: no model or effort flag, no router. Identical to the terminal.
     static let `default` = QuickSessionConfiguration(
@@ -151,19 +154,21 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
         harness: QuickHarness = .claude,
         modelID: String,
         effort: QuickEffort,
-        proxyEnabled: Bool
+        proxyEnabled: Bool,
+        account: String? = nil
     ) {
         self.harness = harness
         self.modelID = modelID
         self.effort = effort
         self.proxyEnabled = proxyEnabled
+        self.account = harness == .freehand ? account : nil
     }
 
     private enum CodingKeys: String, CodingKey {
         case harness
         case modelID
         case effort
-        case proxyEnabled
+        case proxyEnabled, account
     }
 
     /// Configurations saved before the harness field existed are Claude sessions.
@@ -172,6 +177,7 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
         harness = try container.decodeIfPresent(QuickHarness.self, forKey: .harness) ?? .claude
         modelID = try container.decode(String.self, forKey: .modelID)
         effort = try container.decode(QuickEffort.self, forKey: .effort)
+        account = try container.decodeIfPresent(String.self, forKey: .account)
         proxyEnabled = try container.decode(Bool.self, forKey: .proxyEnabled)
     }
 
@@ -206,6 +212,9 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
     }
 
     var terminalStatus: String {
+        if harness == .freehand {
+            return ["Freehand", account, isDefaultModel ? "기본" : modelID].compactMap { $0 }.joined(separator: " · ")
+        }
         if harness == .codex {
             return isDefaultModel
                 ? "Codex · 기본 앱 설정"
@@ -271,6 +280,7 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
 }
 
 enum QuickComposerPreferences {
+    private static let accountKey = "quickComposer.freehand.account"
     private static let harnessKey = "quickComposer.harness"
     private static let modelKey = "quickComposer.modelID"
     private static let effortKey = "quickComposer.effort"
@@ -288,7 +298,7 @@ enum QuickComposerPreferences {
             harness: harness,
             modelID: modelID,
             effort: effort,
-            proxyEnabled: defaults.bool(forKey: proxyKey)
+            proxyEnabled: defaults.bool(forKey: proxyKey), account: defaults.string(forKey: accountKey)
         )
     }
 
@@ -296,6 +306,7 @@ enum QuickComposerPreferences {
         _ configuration: QuickSessionConfiguration,
         to defaults: UserDefaults = .standard
     ) {
+        if configuration.harness == .freehand { defaults.set(configuration.account, forKey: accountKey) }
         defaults.set(configuration.harness.rawValue, forKey: harnessKey)
         defaults.set(configuration.modelID, forKey: modelKey)
         defaults.set(configuration.effort.rawValue, forKey: effortKey)
@@ -313,13 +324,13 @@ enum QuickComposerPreferences {
                 harness: configuration.harness,
                 modelID: QuickModelOption.defaultID,
                 effort: configuration.effort,
-                proxyEnabled: false
+                proxyEnabled: false, account: configuration.account
             )
         }
         guard let model = availableModels.first(where: {
             $0.id == configuration.modelID && $0.harness == configuration.harness
         }) else {
-            return .defaultConfiguration(for: configuration.harness)
+            return QuickSessionConfiguration(harness: configuration.harness, modelID: "", effort: .high, proxyEnabled: false, account: configuration.account)
         }
         let effort = model.supportedEfforts.contains(configuration.effort)
             ? configuration.effort
@@ -328,7 +339,7 @@ enum QuickComposerPreferences {
             harness: configuration.harness,
             modelID: model.id,
             effort: effort,
-            proxyEnabled: configuration.proxyEnabled
+            proxyEnabled: configuration.proxyEnabled, account: configuration.account
         )
     }
 }
@@ -367,6 +378,14 @@ final class QuickModelCatalog: ObservableObject {
         switch harness {
         case .claude:
             refreshClaude()
+        case .freehand:
+            routerAvailable = false
+            models = [.defaultOption(for: .freehand)] + CodexModelDiscovery.discover().map { model in
+                QuickModelOption(id: model.id, displayName: model.displayName,
+                                 supportedEfforts: model.supportedEfforts.filter { $0 != .ultra && $0 != .minimal },
+                                 harness: .freehand)
+            }
+            isLoading = false
         case .codex:
             routerAvailable = false
             refreshTask = Task { [weak self] in

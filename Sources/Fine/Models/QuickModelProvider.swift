@@ -55,7 +55,7 @@ enum QuickModelProvider: String, CaseIterable, Identifiable {
 
 extension QuickModelOption {
     var provider: QuickModelProvider {
-        if harness == .codex { return .codex }
+        if harness == .codex || harness == .freehand { return .codex }
         if harness == .opencode { return .opencode }
         if harness == .omp { return .omp }
         if harness == .agy { return .agy }

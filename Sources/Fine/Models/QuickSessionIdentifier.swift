@@ -2,7 +2,12 @@ import Foundation
 
 /// UUIDs are case-insensitive; OpenCode's native IDs are case-sensitive.
 enum QuickSessionIdentifier {
+    private static func freehand(_ value: String) -> Bool {
+        value.utf8.count == 22 && value.range(of: #"^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$"#, options: .regularExpression) != nil
+    }
+
     static func storageKey(_ value: String) -> String? {
+        if freehand(value) { return value }
         if UUID(uuidString: value) != nil { return value.lowercased() }
         guard value.hasPrefix("ses_"), value.count > 4, value.count <= 128,
               value.dropFirst(4).utf8.allSatisfy({
@@ -12,6 +17,7 @@ enum QuickSessionIdentifier {
     }
 
     static func isValid(_ value: String, for harness: QuickHarness) -> Bool {
+        if harness == .freehand { return freehand(value) }
         if harness == .opencode { return value.hasPrefix("ses_") && storageKey(value) != nil }
         // omp: 아직 세션이 생성된 적이 없어 실제 ID 형식을 확인하지 못했다.
         // `omp -r`은 ID 접두사·경로·피커를 모두 받으므로, 확인 전까지는 기본 규칙을 따른다.

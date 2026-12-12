@@ -92,7 +92,7 @@ private struct SessionModelPickerView: View {
                         harness: session.configuration.harness,
                         modelID: selectedModelID,
                         effort: selectedEffort,
-                        proxyEnabled: session.configuration.proxyEnabled
+                        proxyEnabled: session.configuration.proxyEnabled, account: session.configuration.account
                     )
                     session.isModelPickerPresented = false
                     // Let the overlay leave the hierarchy before the session,
@@ -127,7 +127,7 @@ private struct SessionModelPickerView: View {
         case .codex: return "Codex 기본 설정으로 같은 대화를 다시 시작합니다."
         case .opencode: return "OpenCode 세션은 터미널처럼 /models 명령으로 전환합니다."
         case .omp: return "같은 대화를 선택한 모델로 다시 시작합니다. 나머지 역할 모델은 omp 설정을 따릅니다."
-        case .agy: return "같은 대화를 선택한 모델로 다시 시작합니다."
+        case .agy, .freehand: return "같은 대화를 선택한 모델로 다시 시작합니다."
         }
     }
 
@@ -137,6 +137,7 @@ private struct SessionModelPickerView: View {
         case .codex: return "Codex가 세션 ID를 만들기 전에는 재시작할 수 없습니다"
         case .opencode: return "OpenCode 세션은 앱에서 재시작하지 않습니다"
         case .omp: return "omp가 세션 ID를 만들기 전에는 재시작할 수 없습니다"
+        case .freehand: return "Freehand 대화 ID를 확인한 뒤 재시작할 수 있습니다"
         case .agy: return "Antigravity가 대화 ID를 만들기 전에는 재시작할 수 없습니다 — 첫 메시지를 보낸 뒤에 됩니다"
         }
     }

@@ -398,6 +398,7 @@ enum ControlCommands {
                 completion(.ok([
                     "harness": harness.rawValue,
                     "routerAvailable": catalog.routerAvailable,
+                    "accounts": harness == .freehand ? FreehandAccount.available().map { ["id": $0.id, "label": $0.title] } : [],
                     "models": catalog.models.map { m in
                         ["id": m.id, "displayName": m.displayName, "efforts": m.supportedEfforts.map(\.rawValue)] as [String: Any]
                     },
@@ -424,8 +425,11 @@ enum ControlCommands {
                         let rawConfiguration = try ControlArguments.configuration(
                             base: QuickComposerPreferences.load(),
                             harness: r.string("harness"), model: r.string("model"),
-                            effort: r.string("effort"), proxy: r.bool("proxy")
+                            effort: r.string("effort"), proxy: r.bool("proxy"), account: r.string("account")
                         )
+                        if let id = rawConfiguration.account, !FreehandAccount.available().contains(where: { $0.id == id }) {
+                            throw fail("Freehand account unavailable: \(id)")
+                        }
                         let configuration = rawConfiguration.isAutoModel
                             ? QuickSessionConfiguration(
                                 harness: rawConfiguration.harness,
@@ -488,8 +492,9 @@ enum ControlCommands {
                 case "codex": harness = .codex
                 case "claude": harness = .claude
                 case "agy": harness = .agy
+                case "freehand": harness = .freehand
                 default:
-                    completion(.error("\(name) is a \(row.kind ?? "shell") session — Fine tabs hold Claude, Codex and agy"))
+                    completion(.error("\(name) is a \(row.kind ?? "shell") session — Fine tabs hold Claude, Codex, Freehand and agy"))
                     return
                 }
             }
@@ -532,6 +537,8 @@ enum ControlCommands {
             harness = explicit
         } else if let saved {
             harness = saved.harness
+        } else if QuickSessionIdentifier.isValid(id, for: .freehand) {
+            harness = .freehand
         } else if id.hasPrefix("ses_") {
             harness = .opencode
         } else if HarnessSessionStore.local.metadata(harness: .codex, sessionID: id) != nil {
@@ -658,6 +665,7 @@ enum ControlCommands {
             "window": entry.state.windowStateID.uuidString,
             "windowIndex": windowIndex,
         ]
+        if let account = s.configuration.account { row["account"] = account }
         // 셸 안에서 도는 하니스(셸이 사라졌다 다시 뜨면 이 대화를 다시 연다).
         if s.isShell, let agent = s.shellAgent {
             row["shellAgent"] = ["harness": agent.harness.rawValue, "conversationID": agent.conversationID,

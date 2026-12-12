@@ -15,6 +15,8 @@ struct HarnessSessionStore {
     var agyDatabase: URL = FinePaths.home
         .appendingPathComponent(".gemini/antigravity-cli/conversation_summaries.db")
 
+    var freehandSessions: URL = Freehand.sessions
+
     static var local: Self {
         let home = FinePaths.home
         let environment = ProcessInfo.processInfo.environment
@@ -36,6 +38,11 @@ struct HarnessSessionStore {
     }
 
     func metadata(harness: QuickHarness, sessionID: String) -> HarnessSessionMetadata? {
+        if harness == .freehand {
+            guard QuickSessionIdentifier.isValid(sessionID, for: harness),
+                  let row = Freehand.conversation(freehandSessions.appendingPathComponent(sessionID)) else { return nil }
+            return HarnessSessionMetadata(id: sessionID, title: row.aiTitle)
+        }
         guard harness != .claude else { return nil }
         if harness == .agy {
             guard let row = read(agyDatabase, query: """
@@ -62,7 +69,7 @@ struct HarnessSessionStore {
     ) -> String? {
         guard harness != .claude else { return nil }
         // agy는 시각으로 짐작하지 않는다 — 탭의 프로세스가 연 대화 파일로 찾는다(AgySessionResolver).
-        if harness == .agy { return nil }
+        if harness == .agy || harness == .freehand { return nil }
         let query: String
         var arguments: [String]
         if harness == .codex {
@@ -123,6 +130,7 @@ struct HarnessSessionStore {
         return codex.compactMap { Self.conversation($0, harness: .codex) }
             + openCode.compactMap { Self.conversation($0, harness: .opencode) }
             + agy.compactMap { Self.conversation($0, harness: .agy) }
+            + Freehand.recent(in: freehandSessions, cwd: workingDirectory, limit: limit)
     }
 
     /// 이 가운데 부모 대화가 있는 것(Orchestrator의 하위 에이전트).
@@ -154,7 +162,7 @@ struct HarnessSessionStore {
     }
 
     func resolvingLatest(_ launch: QuickLaunch, harness: QuickHarness, workingDirectory: String) -> QuickLaunch {
-        guard case .resumeLatest = launch, harness != .claude else { return launch }
+        guard case .resumeLatest = launch, harness != .claude, harness != .freehand else { return launch }
         let rows: [[String: String]]?
         if harness == .agy {
             rows = read(agyDatabase, query: """

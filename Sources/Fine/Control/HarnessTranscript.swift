@@ -32,6 +32,11 @@ enum HarnessTranscript {
         case .omp:
             guard let session = OmpSessionResolver.session(id: sessionID) else { return nil }
             return recentMessages(in: session.url, limit: limit, using: ompMessage)
+        case .freehand:
+            guard QuickSessionIdentifier.isValid(sessionID, for: harness),
+                  let data = try? Data(contentsOf: store.freehandSessions.appendingPathComponent(sessionID)
+                    .appendingPathComponent("log/journal.jsonl"), options: .mappedIfSafe) else { return nil }
+            return Freehand.messages(data, limit: limit)
         case .agy:
             // 대화 본문은 conversations/<id>.db 안의 protobuf다. 형식을 확인하기 전에는
             // 추측해서 엉뚱한 본문을 보이느니 "없음"으로 둔다. 화면은 `fine read`로 읽는다.

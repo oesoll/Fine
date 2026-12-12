@@ -5,6 +5,8 @@ struct QuickHomeView: View {
     @StateObject private var modelCatalog = QuickModelCatalog()
     @State private var prompt = ""
     @State private var harness: QuickHarness
+    @State private var accounts: [FreehandAccount] = []
+    @State private var account: String?
     @State private var selectedModelID: String
     @State private var selectedEffort: QuickEffort
     @State private var proxyEnabled: Bool
@@ -23,6 +25,7 @@ struct QuickHomeView: View {
         _isFinding = State(initialValue: finding)
         let saved = QuickComposerPreferences.load()
         _harness = State(initialValue: saved.harness)
+        _account = State(initialValue: saved.account)
         _selectedModelID = State(initialValue: saved.modelID)
         _selectedEffort = State(initialValue: saved.effort)
         _proxyEnabled = State(initialValue: saved.proxyEnabled)
@@ -58,6 +61,7 @@ struct QuickHomeView: View {
         }
         .task(id: behindTerminal ? nil : harness) {
             guard !behindTerminal else { return }
+            if harness == .freehand { accounts = FreehandAccount.available() }
             modelCatalog.refresh(harness: harness)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(180))
@@ -90,6 +94,7 @@ struct QuickHomeView: View {
             guard !Task.isCancelled else { return }
             animateFind { findStatus = .idle }
         }
+        .onChange(of: account) { persistSelection() }
         .onChange(of: selectedEffort) { persistSelection() }
         .onChange(of: proxyEnabled) { persistSelection() }
         .onChange(of: modelCatalog.models) { _, models in
@@ -259,8 +264,47 @@ struct QuickHomeView: View {
         return "\(name) · \(selectedEffort.displayName)"
     }
 
+    private var accountTitle: String {
+        guard let account else { return "기본 로그인" }
+        return accounts.first { $0.id == account }?.label.components(separatedBy: " · ").first ?? "계정 다시 선택"
+    }
+
+    private func showAccounts() {
+        accounts = FreehandAccount.available()
+        let menu = NSMenu()
+        let options: [(String?, String)] = [(nil, "Freehand 기본 로그인")] + accounts.map { ($0.id, $0.title) }
+        for (id, name) in options {
+            let item = NSMenuItem(title: name, action: #selector(AccountMenuTarget.pick(_:)), keyEquivalent: "")
+            item.state = id == account ? .on : .off
+            item.representedObject = id
+            item.target = AccountMenuTarget.shared
+            menu.addItem(item)
+            if id == nil { menu.addItem(.separator()) }
+        }
+        if let view = NSApp.keyWindow?.contentView, let event = NSApp.currentEvent {
+            AccountMenuTarget.shared.onPick = { account = $0 }
+            defer { AccountMenuTarget.shared.onPick = nil }
+            NSMenu.popUpContextMenu(menu, with: event, for: view)
+        }
+    }
+
+    private final class AccountMenuTarget: NSObject {
+        static let shared = AccountMenuTarget()
+        var onPick: ((String?) -> Void)?
+        @objc func pick(_ sender: NSMenuItem) { onPick?(sender.representedObject as? String) }
+    }
+
     private var modelOptions: some View {
         HStack(spacing: 6) {
+            if harness == .freehand && (!accounts.isEmpty || account != nil) {
+                Button { showAccounts() } label: {
+                    FineControlPill(title: accountTitle) { Image(systemName: "person.crop.circle") }
+                }
+                .buttonStyle(.finePress)
+                .help("새 대화의 Codex 계정 · 기존 대화는 원래 계정으로 이어집니다")
+                .accessibilityLabel("Freehand 계정")
+                .accessibilityValue(accountTitle)
+            }
             modelPicker
         }
     }
@@ -289,6 +333,10 @@ struct QuickHomeView: View {
             prompt = ""
             animateFind { isFinding = false }
             find(initialPrompt)
+            return
+        }
+        if harness == .freehand, let account, !FreehandAccount.available().contains(where: { $0.id == account }) {
+            showAccounts()
             return
         }
         prompt = ""
@@ -340,6 +388,7 @@ struct QuickHomeView: View {
             return "OpenCode 모델 선택 — opencode.json에 허용한 모델만 보입니다"
         case .omp:
             return "omp의 default 역할 모델을 고릅니다 — smol·slow·plan은 config.yml을 따릅니다"
+        case .freehand: return "Freehand 모델과 추론 깊이 선택"
         case .agy:
             return "Antigravity 모델 선택 — 깊이는 모델 이름에 들어 있습니다"
         case .claude:
@@ -360,7 +409,7 @@ struct QuickHomeView: View {
             harness: harness,
             modelID: selectedModelID,
             effort: selectedEffort,
-            proxyEnabled: proxyEnabled
+            proxyEnabled: proxyEnabled, account: account
         )
     }
 
@@ -381,6 +430,7 @@ struct QuickHomeView: View {
             return selectedModel.isDefault
                 ? "omp 설정의 역할 모델 그대로 시작합니다"
                 : "default 역할만 바꿔 시작합니다 · smol·slow·plan은 그대로"
+        case .freehand: return "Freehand · \(accountTitle)"
         case .agy:
             return selectedModel.isDefault
                 ? "Antigravity 기본 모델로 시작합니다"
