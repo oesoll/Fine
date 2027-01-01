@@ -11,6 +11,8 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
     @Published var name: String
     /// 묶인 메인 탭. 한 단만 — 하위 탭 아래에 또 묶지 않는다(AppState.normalizeGroups).
     @Published var parentID: UUID?
+    @Published var folderID: UUID?
+    @Published var tabColor: TabColor?
     /// 사용자가 직접 지은 이름인가. 하네스가 만든 제목이 이것을 덮지 않는다.
     @Published private(set) var isNameUserSet = false
     @Published var isRunning = false
@@ -19,7 +21,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     let launch: QuickLaunch
     let isShell: Bool
-    let configuration: QuickSessionConfiguration
+    @Published private(set) var configuration: QuickSessionConfiguration
+    // One launch only. Never serialize an instruction to switch accounts into a window snapshot.
+    var switchFreehandAccount = false
     private let initialName: String
     private(set) var terminalView: FineTerminalView?
     private var started = false
@@ -81,7 +85,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     var resumableSessionID: String? { sessionId }
     var currentLaunch: QuickLaunch {
-        if [.codex, .freehand].contains(configuration.harness), let sessionId { return .resume(sessionId: sessionId) }
+        if [.claude, .codex, .freehand].contains(configuration.harness), let sessionId { return .resume(sessionId: sessionId) }
         return launch
     }
 
@@ -122,6 +126,8 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         )
         isNameUserSet = snapshot.isNameUserSet ?? false
         parentID = snapshot.parentID
+        folderID = snapshot.folderID
+        tabColor = snapshot.tabColor.flatMap(TabColor.init(rawValue:))
         smSessionName = snapshot.smSessionName
         if isShell { shellAgent = snapshot.shellAgent }
         // Fine이 띄운 세션은 탭 UUID에서 온 이름이다. 그렇지 않으면 sm에서 옮겨 온 세션 — 붙기만 한다.
@@ -147,8 +153,18 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             parentID: parentID,
             smSessionName: smSessionName,
             isShell: isShell ? true : nil,
-            shellAgent: isShell ? shellAgent : nil
+            shellAgent: isShell ? shellAgent : nil,
+            folderID: folderID,
+            tabColor: tabColor?.rawValue
         )
+    }
+
+    /// A model/account restart replaces the PTY, not the user's sidebar choices.
+    func inheritSidebarState(from session: TerminalSession) {
+        isNameUserSet = session.isNameUserSet
+        parentID = session.parentID
+        folderID = session.folderID
+        tabColor = session.tabColor
     }
 
     /// 사용자가 붙인 이름. 하네스가 만든 제목이 이것을 덮지 않는다 —
@@ -254,10 +270,25 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             currentLaunch, harness: configuration.harness, workingDirectory: directory
         )
         if case .resume(let id) = effectiveLaunch { sessionId = id }
+        var pinnedCodex: [String: String]?
+        if configuration.harness == .codex {
+            if SmSessionBridge.isAvailable && (attachesOnly || smSessionName != nil) {
+                pinnedCodex = [:] // 기존 sm 프로세스는 이미 자기 계정으로 실행 중이다.
+            } else {
+                guard let resolved = FineCodexAccount.current.resolvedEnvironment(configuration.account, launch: effectiveLaunch) else {
+                    startError = "Codex 로그인 확인 필요 · 선택한 계정 또는 대화를 만든 계정으로 로그인하세요."
+                    isRunning = false
+                    return
+                }
+                pinnedCodex = resolved
+            }
+        }
+        let switchAccount = switchFreehandAccount
+        switchFreehandAccount = false
         environment = QuickSessionPolicy.applyingEnvironment(
             environment,
             launch: effectiveLaunch,
-            configuration: configuration
+            configuration: configuration, pinnedCodex: pinnedCodex
         )
 
         // sm 모드: 에이전트는 sm 세션으로 띄우고 이 탭은 거기에 붙는다 — Fine이 내려가도 대화가 산다.
@@ -272,13 +303,15 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             }
             if let spawn = SmSessionBridge.spawn(name: name, tabID: id, launch: effectiveLaunch,
                                                 configuration: configuration, workingDirectory: directory,
-                                                path: environment["PATH"] ?? "") {
+                                                path: environment["PATH"] ?? "", switchFreehandAccount: switchAccount,
+                                                pinnedCodex: pinnedCodex) {
                 startHeld(name: name, spawn: spawn, environment: environment, executable: executable)
                 return
             }
         }
 
-        startDirect(shell: shell, arguments: Self.launchArguments(launch: effectiveLaunch, configuration: configuration),
+        startDirect(shell: shell, arguments: Self.launchArguments(launch: effectiveLaunch, configuration: configuration,
+                                                                  switchFreehandAccount: switchAccount),
                     environment: environment, base: base, directory: directory)
     }
 
@@ -333,6 +366,11 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             DispatchQueue.main.async {
                 guard let self, self.heldGeneration == generation else { return }
                 if let failure {
+                    // Failed route startup leaves the conversation on its old account.
+                    if self.configuration.harness == .freehand, let id = self.sessionId,
+                       let metadata = HarnessSessionStore.local.metadata(harness: .freehand, sessionID: id) {
+                        self.applyMetadata(metadata)
+                    }
                     self.startError = "sm 세션을 띄우지 못했습니다: \(failure)"
                     self.isRunning = false
                     return
@@ -428,7 +466,18 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         guard isHeld, started, startError == nil else { return }
         pendingLower?.cancel()
         pendingLower = nil
-        if isVisible { raiseHeld(); return }
+        // A held tab can change branches outside Fine. Recheck on return and leave
+        // it unscheduled while hidden once the initial conversation is identified.
+        if !isShell, heldReady, isRunning, sessionId != nil, smSessionName?.contains("@") == false {
+            if isVisible, identityPollDelay != nil {
+                refreshSessionMetadata(processIdentifier: 0)
+            }
+            scheduleIdentityPoll()
+        }
+        if isVisible {
+            raiseHeld()
+            return
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isVisible else { return }
             self.pendingLower = nil
@@ -449,13 +498,13 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         let generation = UUID()
         raiseGeneration = generation
         if view.stage.hasFrame {
-            let (attach, lease) = heldLaunch(name, executable: executable, view: view)
+            let attach = Self.heldLaunch(name, executable: executable)
             let mayBeAsleep = loweredAt.map { Date().timeIntervalSince($0) > 60 * 60 } ?? false
             let resting = view.stage.isCovered && view.stage.look != .clear
             if !resting { reconnecting = false }
             if !reconnecting { view.stage.caption = nil }
             connect(view, name: name, attach: attach, covered: true,
-                    look: mayBeAsleep || resting ? .waking : .clear, generation: generation, lease: lease)
+                    look: mayBeAsleep || resting ? .waking : .clear, generation: generation)
             return
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -469,39 +518,33 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                     return
                 }
                 if let screen { view.rest(replaying: screen) }
-                let (attach, lease) = self.heldLaunch(name, executable: executable, view: view)
+                let attach = Self.heldLaunch(name, executable: executable)
                 self.connect(view, name: name, attach: attach, covered: screen != nil, look: .waking,
-                             generation: generation, lease: lease)
+                             generation: generation)
             }
         }
     }
 
-    /// sm 세션을 보는 표면의 실행 방법. 이 맥에서 깨어 있는 세션이면 PTY를 빌려 표면이 직접 읽고 쓰고
-    /// (HoldLease, 시험 기능), 아니면 `sm-session attach`가 깨우고 중계한다.
-    private func heldLaunch(_ name: String, executable: String,
-                            view: FineTerminalView) -> (GhosttyTerminalView.Launch, HoldLease?) {
-        let directory = QuickSessionPolicy.ensureWorkingDirectory()
-        if HoldLease.isEnabled, let socket = HoldLease.socketPath(for: name),
-           let lease = HoldLease.borrow(socket: socket, size: view.gridSize) {
-            let adopted = GhosttyTerminalView.AdoptedPTY(master: lease.master, tee: lease.tee, screenFile: lease.screenFile)
-            return (.init(command: nil, workingDirectory: directory, adopted: adopted), lease)
+    /// The holder owns all output. Even if Fine is suspended the agent can keep writing.
+    static func heldLaunch(_ name: String, executable: String) -> GhosttyTerminalView.Launch {
+        var launch = GhosttyTerminalView.Launch(command: SmSessionBridge.attachCommand(name, executable: executable),
+                                               workingDirectory: QuickSessionPolicy.ensureWorkingDirectory())
+        #if SEOL_DIRECT_INPUT
+        if !name.contains("@"), ProcessInfo.processInfo.environment["FINE_DIRECT_PTY"] != "0",
+           UserDefaults.standard.object(forKey: "FineDirectPTY") as? Bool != false {
+            launch.localSession = name
         }
-        return (.init(command: SmSessionBridge.attachCommand(name, executable: executable), workingDirectory: directory), nil)
+        #endif
+        return launch
     }
 
     private func connect(_ view: FineTerminalView, name: String, attach: GhosttyTerminalView.Launch, covered: Bool,
-                         look: GhosttySessionStage.Look, generation: UUID, lease: HoldLease? = nil) {
+                         look: GhosttySessionStage.Look, generation: UUID) {
         let live = view.start(attach, covered: covered)
         if live.failedToStart {
-            lease?.abandon()
             heldAttached = false
             startError = "터미널 시작 실패: libghostty 표면을 만들지 못했습니다"
             return
-        }
-        if let lease {
-            // 표면이 PTY를 놓으면(가려짐·멈춤) 돌려주고, 표면을 풀면 사본 소켓까지 닫는다.
-            live.onPTYReleased = { lease.returnPTY() }
-            live.onSurfaceFreed = { lease.close() }
         }
         if covered { view.stage.setLook(look) }
         view.stage.onReveal = { [weak self, weak view] in
@@ -695,7 +738,7 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
         titleCancellable = nil
         metadataGeneration = UUID()
         metadataRefreshInFlight = false
-        if [.codex, .freehand].contains(configuration.harness), sessionId != nil {} else if case .resume = launch {} else if case .resumeLatest = launch, sessionId != nil {} else {
+        if [.claude, .codex, .freehand].contains(configuration.harness), sessionId != nil {} else if case .resume = launch {} else if case .resumeLatest = launch, sessionId != nil {} else {
             sessionId = nil
             if !isNameUserSet { name = initialName }
         }
@@ -705,7 +748,6 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             titleCancellable = scanner.$aiTitlesBySessionId
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] titles in self?.updateTitle(titlesBySessionId: titles) }
-            scanner.start()
             if let sessionId { scanner.track(sessionID: sessionId, owner: id) }
         }
 
@@ -717,39 +759,43 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                   let leader = self.processGroupLeader else { return }
             self.refreshSessionMetadata(processIdentifier: leader)
         }
-        // 다른 기기의 sm 세션(NAME@HOST)은 이 맥의 sm-session ls에 없어 대화 id가 끝내 안 잡힌다. 타이머를 걸면
-        // 2초마다 ls를 하나씩 띄우며 영영 돈다(12/01 @arch 탭 하나가 맥 발열을 보탰다). 원격 탭은 다시 묻지 않는다.
-        if smSessionName?.contains("@") == true { return }
-        var lastPoll = Date()
-        identityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) {
-            [weak self] timer in
-            guard let self, self.isRunning else {
-                timer.invalidate()
-                return
-            }
-            if self.sessionId != nil {
-                // Claude, agy, opencode, omp do not switch sessions automatically; stop polling once resolved.
-                if ![.codex, .freehand].contains(self.configuration.harness) {
-                    timer.invalidate()
-                    self.identityTimer = nil
-                    return
-                }
-                guard AppResourcePolicy.hasVisibleWindows else { return }
-                let now = Date()
-                guard now.timeIntervalSince(lastPoll) >= 30 else { return }
-                lastPoll = now
-                self.refreshSessionMetadata(processIdentifier: self.processGroupLeader ?? 0)
-                return
-            }
-            let age = Date().timeIntervalSince(self.identityStartedAt)
-            if age > 10 && !AppResourcePolicy.hasVisibleWindows { return }
-            let minGap: TimeInterval = age > 30 ? 15 : 2
-            let now = Date()
-            guard now.timeIntervalSince(lastPoll) >= minGap else { return }
-            lastPoll = now
-            self.refreshSessionMetadata(processIdentifier: self.processGroupLeader ?? 0)
+        scheduleIdentityPoll()
+    }
+
+    static func identityPollDelay(harness: QuickHarness, heldName: String?, identified: Bool,
+                                  visible: Bool, age: TimeInterval) -> TimeInterval? {
+        // Remote sessions cannot be resolved by the local session layer.
+        guard heldName?.contains("@") != true else { return nil }
+        guard identified else { return age > 30 ? 15 : 2 }
+        if heldName != nil && !visible { return nil }
+        switch harness {
+        case .claude: return heldName == nil ? nil : 30
+        case .codex, .freehand: return 30
+        default: return nil
         }
-        identityTimer?.tolerance = 0.5
+    }
+
+    private var identityPollDelay: TimeInterval? {
+        Self.identityPollDelay(harness: configuration.harness, heldName: smSessionName,
+                               identified: sessionId != nil, visible: isVisible,
+                               age: Date().timeIntervalSince(identityStartedAt))
+    }
+
+    private func scheduleIdentityPoll() {
+        identityTimer?.invalidate()
+        identityTimer = nil
+        guard isRunning, let delay = identityPollDelay else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, self.isRunning, let current = self.identityPollDelay else { return }
+            // An initial probe may have resolved the session while this timer was pending.
+            let starting = self.sessionId == nil && Date().timeIntervalSince(self.identityStartedAt) <= 10
+            if current <= delay, starting || AppResourcePolicy.hasVisibleWindows {
+                self.refreshSessionMetadata(processIdentifier: self.processGroupLeader ?? 0)
+            }
+            self.scheduleIdentityPoll()
+        }
+        timer.tolerance = min(2, delay / 4)
+        identityTimer = timer
     }
 
     /// `processIdentifier`: 앞 프로세스 그룹의 리더. Codex는 그룹 전체가 연 파일로, Claude는 그룹 안에서
@@ -772,8 +818,9 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
             // agy는 agy 종류 세션(agy-tui)이면 sm이 안다: 그 아래 `agy acp`는 대화 .db를 열어 두지 않아 lsof로는
             // 못 찾는다(12/09 확인). 셸 세션에 실린 순정 agy(옛 탭)는 sm이 모르므로 lsof로 찾는다.
             // 원격 세션(NAME@HOST)은 이 맥의 ls에 없다 — 묻지 않는다.
-            let heldSession = (harness == .claude || harness == .codex || harness == .agy || harness == .freehand) && heldName?.contains("@") != true
-                ? heldName.flatMap { SmSessionBridge.row(named: $0)?.session } : nil
+            let heldRow = (harness == .claude || harness == .codex || harness == .agy || harness == .freehand) && heldName?.contains("@") != true
+                ? heldName.flatMap { SmSessionBridge.row(named: $0) } : nil
+            let heldSession = heldRow?.session
             let activeCodexID = harness == .codex
                 ? (heldName != nil ? heldSession : CodexSessionResolver.sessionId(processIdentifier: processIdentifier))
                 : nil
@@ -824,24 +871,37 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
                 guard let self, self.metadataGeneration == generation else { return }
                 self.metadataRefreshInFlight = false
                 if let metadata {
-                    self.applyMetadata(metadata, confirmedCodexIdentity: activeCodexID ?? activeAgyID ?? (harness == .freehand ? heldSession : nil))
+                    let confirmed = harness == .claude ? heldRow?.activeSession
+                        : activeCodexID ?? activeAgyID ?? (harness == .freehand ? heldSession : nil)
+                    self.applyMetadata(metadata, confirmedIdentity: confirmed)
                 }
             }
         }
     }
 
-    func applyMetadata(_ metadata: HarnessSessionMetadata, confirmedCodexIdentity: String? = nil) {
-        // 프로세스가 지금 연 파일로 확인한 ID(Codex·agy)는 대화가 바뀌면 탭도 따라간다.
-        let confirmedSwitch = (configuration.harness == .codex || configuration.harness == .agy || configuration.harness == .freehand)
-            && confirmedCodexIdentity == metadata.id
+    func applyMetadata(_ metadata: HarnessSessionMetadata, confirmedIdentity: String? = nil) {
+        // A cached ID is not proof of a branch switch. Only follow the engine's live identity.
+        let confirmedSwitch = [.claude, .codex, .agy, .freehand].contains(configuration.harness)
+            && confirmedIdentity == metadata.id
         guard sessionId == nil || sessionId == metadata.id || confirmedSwitch else { return }
         let identityChanged = sessionId != metadata.id
-        sessionId = metadata.id
         if identityChanged {
-            if confirmedSwitch, !isNameUserSet { name = metadata.title ?? initialName }
-            configurationStorage.saveIfAbsent(configuration, for: metadata.id)
-            persistenceHandler?()
+            if isModelPickerPresented { objectWillChange.send() }
+            sessionId = metadata.id
+            if confirmedSwitch, !isNameUserSet, configuration.harness != .claude { name = metadata.title ?? initialName }
         }
+        // A restored/attached tab, or /resume inside the TUI, may have a different binding than Fine remembers.
+        let binding = configuration.harness == .freehand ? metadata.freehandBinding : nil
+        let accountChanged = binding.map { $0.account != configuration.account } ?? false
+        if accountChanged, let binding {
+            configuration = QuickSessionConfiguration(harness: .freehand, modelID: configuration.modelID,
+                effort: configuration.effort, proxyEnabled: configuration.proxyEnabled, account: binding.account)
+            terminalView?.statusText = configuration.terminalStatus
+            configurationStorage.save(configuration, for: metadata.id)
+        } else if identityChanged {
+            configurationStorage.saveIfAbsent(configuration, for: metadata.id)
+        }
+        if identityChanged || accountChanged { persistenceHandler?() }
         if configuration.harness == .claude {
             updateTitle(titlesBySessionId: QuickConversationScanner.shared.aiTitlesBySessionId)
             if identityChanged { QuickConversationScanner.shared.track(sessionID: metadata.id, owner: id) }
@@ -1037,10 +1097,12 @@ final class TerminalSession: Identifiable, ObservableObject, Equatable {
 
     static func launchArguments(
         launch: QuickLaunch = .blank,
-        configuration: QuickSessionConfiguration = .default
+        configuration: QuickSessionConfiguration = .default,
+        switchFreehandAccount: Bool = false
     ) -> [String] {
         QuickSessionPolicy.shellArguments
-            + [QuickSessionPolicy.launchCommand(for: launch, configuration: configuration)]
+            + [QuickSessionPolicy.launchCommand(for: launch, configuration: configuration,
+                                                switchFreehandAccount: switchFreehandAccount)]
     }
 
     static func == (lhs: TerminalSession, rhs: TerminalSession) -> Bool {

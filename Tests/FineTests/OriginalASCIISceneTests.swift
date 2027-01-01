@@ -15,9 +15,11 @@ final class OriginalASCIISceneTests: XCTestCase {
         }
         let frame = NSRect(x: 0, y: 0, width: 640, height: 400)
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let animated = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !ProcessInfo.processInfo.isLowPowerModeEnabled
         for (scene, behindTerminal, usesWebKit) in [(HomeBackground.lanternLake, true, false),
                                                    (.plain, false, false), (.photo, false, false),
-                                                   (.lanternLake, false, true)] {
+                                                   (.lanternLake, false, animated)] {
             let backdrop = QuickHomeBackdrop(selection: scene, blurAll: behindTerminal)
             let host = NSHostingView(rootView: backdrop)
             window.contentView = host
@@ -42,7 +44,7 @@ final class OriginalASCIISceneTests: XCTestCase {
         }
         let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: vendor.appendingPathComponent("upstream.json"))) as? [String: Any])
         let scenes = try XCTUnwrap(manifest["scenes"] as? [String])
-        XCTAssertEqual(Set(scenes), Set(ASCIIScene.allCases.map(\.rawValue)))
+        XCTAssertEqual(Set(scenes), Set(ASCIIScene.allCases.filter { $0.sourceURL != nil }.map(\.rawValue)))
         XCTAssertEqual(scenes.count, 15)
         for (path, digest) in try XCTUnwrap(manifest["sha256"] as? [String: String]) {
             let bytes = try Data(contentsOf: vendor.appendingPathComponent(path))

@@ -31,6 +31,24 @@ struct HomeBackgroundTests {
         #expect(restored.light == .photo)
     }
 
+    @Test func oesollRidgeIsLocalAndSelectableSeparatelyForEachTheme() throws {
+        let suite = "HomeBackgroundTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = HomeBackgroundSettings(defaults: defaults)
+        settings.select(.oesollRidge, for: .dark)
+        let restored = HomeBackgroundSettings(defaults: defaults)
+        #expect(restored.dark == .oesollRidge)
+        #expect(restored.light == .forest)
+        #expect(restored.dark.isPanorama)
+        let scene = try #require(restored.dark.scene)
+        #expect(scene.sourceURL == nil)
+        #expect(scene.rawValue == "oesoll-ridge")
+        #expect(HomeScenePreviews.shared.image(scene) != nil)
+        restored.cycle(1, for: .dark, hasPhoto: false)
+        #expect(restored.dark == .auroraWindow)
+    }
+
     @Test func importsPreserveLegacyPhotoAndFailedReplacements() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

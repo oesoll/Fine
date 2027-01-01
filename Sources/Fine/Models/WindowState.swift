@@ -25,6 +25,9 @@ struct QuickSessionSnapshot: Codable, Equatable, Identifiable {
     var isShell: Bool? = nil
     /// 명령 셸에서 돌던 하니스(셸 탭만). 셸이 사라졌다 다시 뜨면 이 대화를 다시 연다.
     var shellAgent: ShellAgent? = nil
+    var folderID: UUID? = nil
+    // A newer palette must not make the entire window file undecodable.
+    var tabColor: String? = nil
 }
 
 struct WindowState: Codable, Identifiable, Equatable {
@@ -35,6 +38,7 @@ struct WindowState: Codable, Identifiable, Equatable {
     /// Optional for compatibility with Fine state files written before session restoration.
     var sessions: [QuickSessionSnapshot]? = nil
     var selectedSessionID: UUID? = nil
+    var folders: [TabFolder]? = nil
 
     var resolvedIsZoomed: Bool { isZoomed ?? false }
     var resolvedIsFullscreen: Bool { isFullscreen ?? false }

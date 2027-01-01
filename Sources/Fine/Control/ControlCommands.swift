@@ -109,16 +109,6 @@ enum ControlCommands {
             entry.state.removeSession(session)
             return ["closed": session.id.uuidString]
 
-        case "tab.handoff":
-            // 이 탭의 에이전트를 sm으로 옮긴다(세션은 그대로, Fine 탭만 떨어진다).
-            let (entry, _, session, _) = try tab(r)
-            guard let name = session.smSessionName else {
-                throw fail("this tab runs its agent directly (not an sm session) — nothing to move")
-            }
-            guard SmSessionBridge.smCLI != nil else { throw fail("sm CLI not found (SpaceManager)") }
-            entry.state.moveToSm(session)
-            return ["moved": session.id.uuidString, "smSession": name]
-
         case "tab.next", "tab.prev":
             let (entry, windowIndex) = try window(r)
             if r.command == "tab.next" { entry.state.selectNextSession() } else { entry.state.selectPreviousSession() }
@@ -211,7 +201,7 @@ enum ControlCommands {
             let data = try JSONEncoder.pretty.encode(WindowStateStorage.shared.states)
             return try JSONSerialization.jsonObject(with: data)
 
-        case "appearance.toggle", "session.find", "conversations.list", "models.list", "session.new", "session.shell", "session.resume", "window.new", "tab.read", "tab.write", "tab.keys", "tab.theme", "tab.transcript", "tab.attach":
+        case "appearance.toggle", "session.find", "conversations.list", "models.list", "session.new", "session.shell", "session.resume", "window.new", "tab.read", "tab.write", "tab.keys", "tab.theme", "tab.transcript", "tab.attach", "tab.handoff":
             throw fail("internal: async command reached sync dispatcher")
         default:
             throw fail("unknown command: \(r.command)")
@@ -244,6 +234,16 @@ enum ControlCommands {
             Task {
                 do { try await AttentionRouter.open(item); completion(.ok(["opened": id])) }
                 catch { completion(.error(String(describing: error))) }
+            }
+            return true
+        }
+        if r.command == "tab.handoff" {
+            let (entry, _, session, _) = try tab(r)
+            guard let name = session.smSessionName else { throw fail("not an sm session") }
+            let id = session.id.uuidString
+            entry.state.moveToSm(session) { failure in
+                if let failure { completion(.error(failure)) }
+                else { completion(.ok(["moved": id, "smSession": name])) }
             }
             return true
         }
@@ -372,17 +372,9 @@ enum ControlCommands {
         case "conversations.list":
             let limit = r.int("limit") ?? 30
             let harness = try ControlArguments.harness(r.string("harness"))
-            // 전체 스캔은 transcript 메타데이터를 다시 읽는다. 창의 스캐너는 페이지만 갖고
-            // 있어 `-n 200` 같은 요청을 못 채우므로, CLI는 유틸리티 큐에서 별도 스캔한다.
-            DispatchQueue.global(qos: .utility).async {
-                let dir = QuickConversationScanner.defaultTranscriptsDirectory()
-                // Only as many Claude transcripts as the answer can show: reading all of them took 17 s (12/09).
-                let rows = QuickConversationScanner.scan(directory: dir, sessionStore: .local,
-                                                         limit: harness == nil || harness == .claude ? limit : 0)
-                    .filter { harness == nil || $0.harness == harness }
-                    .prefix(limit)
-                    .map(describe)
-                completion(.ok(Array(rows)))
+            ControlConversationList.shared.load(harness: harness, limit: limit) { rows in
+                let formatter = ISO8601DateFormatter()
+                completion(.ok(rows.map { describe($0, formatter: formatter) }))
             }
             return true
 
@@ -398,7 +390,7 @@ enum ControlCommands {
                 completion(.ok([
                     "harness": harness.rawValue,
                     "routerAvailable": catalog.routerAvailable,
-                    "accounts": harness == .freehand ? FreehandAccount.available().map { ["id": $0.id, "label": $0.title] } : [],
+                    "accounts": FreehandAccount.available(for: harness).map { ["id": $0.id, "label": $0.title] },
                     "models": catalog.models.map { m in
                         ["id": m.id, "displayName": m.displayName, "efforts": m.supportedEfforts.map(\.rawValue)] as [String: Any]
                     },
@@ -427,15 +419,19 @@ enum ControlCommands {
                             harness: r.string("harness"), model: r.string("model"),
                             effort: r.string("effort"), proxy: r.bool("proxy"), account: r.string("account")
                         )
-                        if let id = rawConfiguration.account, !FreehandAccount.available().contains(where: { $0.id == id }) {
-                            throw fail("Freehand account unavailable: \(id)")
+                        if r.string("account") != nil && !rawConfiguration.harness.supportsAccount {
+                            throw fail("--account requires Codex or Freehand")
+                        }
+                        if let id = rawConfiguration.account,
+                           !FreehandAccount.available(for: rawConfiguration.harness).contains(where: { $0.id == id }) {
+                            throw fail("\(rawConfiguration.harness.title) account unavailable: \(id)")
                         }
                         let configuration = rawConfiguration.isAutoModel
                             ? QuickSessionConfiguration(
                                 harness: rawConfiguration.harness,
                                 modelID: QuickModelOption.defaultID,
                                 effort: rawConfiguration.effort,
-                                proxyEnabled: false
+                                proxyEnabled: false, account: rawConfiguration.account
                             )
                             : rawConfiguration
                         // 부르는 탭이 같은 창에 있으면 그 아래로 묶는다.
@@ -474,7 +470,7 @@ enum ControlCommands {
     /// 기본값)으로 이어 연다. 하네스는 `--harness`, 없으면 저장된 구성, 없으면 ID 모양으로
     /// 추정한다 — `ses_…`는 OpenCode, Codex 스토어에 있으면 Codex, 나머지는 Claude.
     /// sm 세션 하나를 Fine 탭으로 가져온다(sm 패널 메뉴 "Fine으로 옮기기"가 부른다). NAME 또는 NAME@HOST.
-    /// 엔진은 sm이 아는 종류로 정한다(이 맥 세션) — 다른 기기 세션이면 harness 인자, 없으면 Claude로 본다.
+    /// 엔진 정보가 없으면 원격도 해당 기기에 묻는다. 잘못된 Claude 전용 행 가리기를 피한다.
     private static func attach(_ r: ControlRequest, completion: @escaping (ControlResponse) -> Void) throws {
         guard SmSessionBridge.isAvailable else { throw fail("sm-session not found — Fine is not in sm mode here") }
         guard let name = r.string("name"), !name.isEmpty,
@@ -482,10 +478,10 @@ enum ControlCommands {
                          options: .regularExpression) != nil else { throw fail("name required (NAME or NAME@HOST)") }
         let requested = r.string("harness").flatMap(QuickHarness.init(rawValue:))
         DispatchQueue.global(qos: .userInitiated).async {
-            var harness = requested ?? .claude
-            if requested == nil, !name.contains("@") {
+            let harness: QuickHarness
+            if let requested { harness = requested } else {
                 guard let row = SmSessionBridge.row(named: name) else {
-                    completion(.error("no sm session named \(name) on this Mac (sm ls)"))
+                    completion(.error("sm 세션 \(name)의 엔진을 확인하지 못했습니다 (sm ls)"))
                     return
                 }
                 switch row.kind {
@@ -679,17 +675,15 @@ enum ControlCommands {
         return row
     }
 
-    nonisolated private static func describe(_ c: QuickConversation) -> [String: Any] {
+    nonisolated private static func describe(_ c: QuickConversation, formatter: ISO8601DateFormatter) -> [String: Any] {
         [
             "id": c.id,
             "harness": c.harness.rawValue,
             "title": c.aiTitle ?? c.title,
-            "modifiedAt": iso(c.modifiedAt),
+            "modifiedAt": formatter.string(from: c.modifiedAt),
             "transcript": c.transcriptURL?.path ?? "",
         ]
     }
-
-    nonisolated private static func iso(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
 }
 
 private extension JSONEncoder {

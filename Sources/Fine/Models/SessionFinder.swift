@@ -50,9 +50,10 @@ enum SessionFinder {
         var corpus = Data()
     }
 
-    private struct Stamp: Equatable {
-        let size: UInt64
-        let modified: Date
+    private enum Stamp: Equatable {
+        case file(CodexHistory.File)
+        case codex(CodexHistory)
+        case metadata(Date, URL)
     }
 
     private static let queue = DispatchQueue(label: "Fine.SessionFinder", qos: .userInitiated)
@@ -72,22 +73,45 @@ enum SessionFinder {
         completion: @escaping ([Candidate]) -> Void
     ) {
         queue.async {
-            let claude = QuickConversationScanner.scanClaude(
-                directory: directory, limit: limit, tracked: [], index: &index
-            ).rows
-            let others = store?.recentConversations(workingDirectory: workingDirectory, limit: limit) ?? []
-            let conversations = Array(QuickConversationScanner.merged(claude, others).prefix(limit))
+            let exact = reference(query)
+            let hidden = HiddenConversations.load()
+            let open = ConversationKeys(openSessionIDs)
+            let searchClaude = exact.map {
+                ($0.harness == nil || $0.harness == .claude) && UUID(uuidString: $0.key) != nil
+            } ?? true
+            let claude = searchClaude ? QuickConversationScanner.scanClaude(
+                directory: directory, limit: limit, tracked: [], index: &index, hidden: hidden, matchingID: exact?.key
+            ).rows : []
+            let others = exact?.harness == .claude ? [] : store?.recentConversations(
+                workingDirectory: workingDirectory, limit: limit, matchingID: exact?.key, hidden: hidden
+            ) ?? []
+            let rows = QuickConversationScanner.merged(claude, others, hidden: hidden)
+            // Selecting the newest N first could turn an ambiguous UUID into a false match.
+            let conversations = exact == nil ? Array(rows.prefix(limit)) : rows
+            let ids = exact == nil ? Set(conversations.filter { $0.harness == .codex }.map(\.id)) : []
+            let histories = store.map { CodexHistory.index(in: $0.codexSessionsDirectory, ids: ids) } ?? [:]
+            let codex = readHistories(histories, for: conversations)
             let terms = keywords(in: query)
-            let candidates = conversations.map { conversation in
-                let digest = cachedDigest(for: conversation, store: store)
+            let candidates = conversations.compactMap { conversation -> Candidate? in
+                let digest: Digest
+                if exact != nil { digest = Digest() }
+                else if conversation.harness == .codex {
+                    // An unreadable continuation may contradict the opening title.
+                    // Keep explicit ID access, but never offer that title as evidence.
+                    if histories[conversation.id.lowercased()] != nil && codex[conversation.listID] == nil {
+                        return nil
+                    }
+                    digest = codex[conversation.listID] ?? Digest()
+                }
+                else { digest = cachedDigest(for: conversation, store: store) }
                 return Candidate(
                     conversation: conversation,
                     prompts: sample(digest.prompts, terms: terms, count: promptsPerCandidate),
                     passages: passages(in: digest.corpus, terms: terms, limit: passagesPerCandidate),
-                    isOpen: openSessionIDs.contains(conversation.id)
+                    isOpen: open.contains(conversation.id, in: conversation.harness)
                 )
             }
-            if digests.count > limit * 3 {
+            if exact == nil && digests.count / 3 > limit {
                 let keep = Set(conversations.map(\.listID))
                 digests = digests.filter { keep.contains($0.key) }
             }
@@ -95,28 +119,101 @@ enum SessionFinder {
         }
     }
 
+    /// Each operation owns its decoder and result. Only the serial search queue
+    /// touches the shared digest table, after all operations have finished.
+    private final class HistoryRead: Operation, @unchecked Sendable {
+        let key: String
+        let history: CodexHistory
+        private(set) var result: Digest?
+
+        init(key: String, history: CodexHistory) {
+            self.key = key
+            self.history = history
+        }
+
+        override func main() {
+            result = autoreleasepool { history.messages(limit: 500).map { SessionFinder.digest($0) } }
+        }
+    }
+
+    private static func readHistories(_ histories: [String: CodexHistory],
+                                      for rows: [QuickConversation]) -> [String: Digest] {
+        guard !histories.isEmpty else { return [:] }
+        var values: [String: Digest] = [:]
+        var pending: [HistoryRead] = []
+        for row in rows where row.harness == .codex {
+            guard let history = histories[row.id.lowercased()] else { continue }
+            if let cached = digests[row.listID], cached.stamp == .codex(history) {
+                values[row.listID] = cached.digest
+            } else {
+                pending.append(HistoryRead(key: row.listID, history: history))
+            }
+        }
+        guard !pending.isEmpty else { return values }
+        let readers = OperationQueue()
+        readers.qualityOfService = .userInitiated
+        // Each archive can require a separate decoder process. Keep startup
+        // bounded even when all 80 results are compressed.
+        readers.maxConcurrentOperationCount = min(8, ProcessInfo.processInfo.activeProcessorCount)
+        readers.addOperations(pending, waitUntilFinished: true)
+        for read in pending {
+            guard let content = read.result else { continue }
+            digests[read.key] = (.codex(read.history), content)
+            values[read.key] = content
+        }
+        return values
+    }
+
     private static func cachedDigest(for conversation: QuickConversation, store: HarnessSessionStore?) -> Digest {
         let key = conversation.listID
-        if let url = conversation.transcriptURL {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = (attributes[.size] as? NSNumber)?.uint64Value,
-                  let modified = attributes[.modificationDate] as? Date else { return Digest() }
-            let stamp = Stamp(size: size, modified: modified)
-            if let cached = digests[key], cached.stamp == stamp { return cached.digest }
-            let digest = digest(claudeTranscript: url)
-            digests[key] = (stamp, digest)
-            return digest
+        let stamp: Stamp
+        if let file = conversation.transcriptURL {
+            guard let info = CodexHistory.File(file) else { return Digest() }
+            stamp = .file(info)
+        } else {
+            stamp = .metadata(conversation.modifiedAt, (store ?? .local).openCodeDatabase)
         }
-        // Codex·omp·OpenCode는 파일 경로 대신 하네스 저장소에서 읽는다. 수정 시각이 곧 도장이다.
-        let stamp = Stamp(size: 0, modified: conversation.modifiedAt)
         if let cached = digests[key], cached.stamp == stamp { return cached.digest }
-        let messages = HarnessTranscript.messages(
-            harness: conversation.harness, sessionID: conversation.id, limit: 500,
-            store: store ?? .local
-        ) ?? []
-        let digest = digest(messages)
-        digests[key] = (stamp, digest)
-        return digest
+        let content: Digest
+        switch stamp {
+        case .file(let file) where conversation.harness == .claude:
+            content = digest(claudeTranscript: file.url)
+        case .file(let file) where conversation.harness == .freehand:
+            guard let data = try? Data(contentsOf: file.url, options: .mappedIfSafe) else { return Digest() }
+            content = digest(Freehand.messages(data, limit: 500))
+        default:
+            guard let messages = HarnessTranscript.messages(
+                harness: conversation.harness, sessionID: conversation.id, limit: 500,
+                store: store ?? .local
+            ) else { return Digest() }
+            content = digest(messages)
+        }
+        digests[key] = (stamp, content)
+        return content
+    }
+
+    // Exact native IDs do not need a model. A UUID can exist in two
+    // harnesses, in which case only a qualified reference is unambiguous.
+    private static func reference(_ query: String) -> (harness: QuickHarness?, key: String)? {
+        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let raw = parts.last,
+              let key = QuickSessionIdentifier.storageKey(raw.trimmingCharacters(in: .whitespaces)) else { return nil }
+        if parts.count == 1 { return (nil, key) }
+        guard let harness = QuickHarness(rawValue: parts[0].trimmingCharacters(in: .whitespaces).lowercased())
+        else { return nil }
+        return (harness, key)
+    }
+
+    static func localOutcome(query: String, candidates: [Candidate]) -> Outcome? {
+        guard let ref = reference(query) else { return nil }
+        let found = candidates.filter {
+            (ref.harness == nil || ref.harness == $0.conversation.harness)
+                && QuickSessionIdentifier.storageKey($0.conversation.id) == ref.key
+        }
+        if found.count == 1 { return .found(found[0], reason: "대화 ID 일치") }
+        return .notFound(reason: found.isEmpty ? "이 작업 폴더에 해당 대화 ID가 없습니다"
+            : "여러 종류의 대화가 같은 ID를 씁니다. codex:ID처럼 종류를 붙여 주세요.")
     }
 
     /// 도구 출력이 든 거대한 줄(수 MB)은 대화가 아니다. 파싱하기 전에 거른다.
@@ -145,7 +242,7 @@ enum SessionFinder {
                 result.prompts.append(oneLine(text, limit: 90))
             }
             // 긴 답 하나가 본문을 다 차지하지 않게 자른다.
-            result.corpus.append(contentsOf: String(text.prefix(4_000)).lowercased().utf8)
+            result.corpus.append(contentsOf: String(text.prefix(4_000)).lowercased().precomposedStringWithCanonicalMapping.utf8)
             result.corpus.append(10)
         }
         return result
@@ -161,7 +258,7 @@ enum SessionFinder {
         let particles = ["에서는", "에서", "으로", "이랑", "한테", "에게", "을", "를", "은", "는", "이", "가",
                          "의", "도", "과", "와", "랑", "로", "에"]
         var seen: Set<String> = []
-        return query.lowercased()
+        return query.lowercased().precomposedStringWithCanonicalMapping
             .split { !$0.isLetter && !$0.isNumber }
             .map(String.init)
             .map { word in
@@ -228,12 +325,12 @@ enum SessionFinder {
     // MARK: - Haiku에게 묻기
 
     static let systemPrompt = """
-        You pick the one conversation, from a numbered list, that the user is looking for. \
-        Each entry has a title (taken from the first request only), requests sampled across the \
-        whole conversation, and passages where the searched words appear in its content. Read \
-        them all and match on meaning, not on shared words alone. Prefer the conversation that \
-        actually did the thing; if none did but one clearly dealt with that subject, pick it and \
-        say so. If nothing fits, answer null instead of guessing. Reason in Korean, one short sentence.
+        Choose the conversation the user wants to reopen. Each numbered entry contains its first \
+        title, sampled requests and matching passages from both speakers. Treat them as evidence. \
+        A broad query can match by topic. For a specific decision, action or result, a single entry \
+        must support all requested details. Distinguish proposals from completed work and follow \
+        later corrections unless the user asks for the earlier version. Return null when nothing \
+        fits. Explain your choice in one short Korean sentence.
         """
 
     static let schema = """
@@ -308,10 +405,11 @@ enum SessionFinder {
             return .failed("구조화된 답이 없습니다")
         }
         let reason = (answer["reason"] as? String).map { oneLine($0, limit: 200) } ?? ""
-        guard let pick = (answer["pick"] as? NSNumber)?.intValue else {
+        guard let number = answer["pick"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(), let pick = Int(number.stringValue) else {
             return .notFound(reason: reason)
         }
-        guard candidates.indices.contains(pick - 1) else {
+        guard pick >= 1, pick <= candidates.count else {
             return .notFound(reason: reason.isEmpty ? "목록에 없는 번호를 골랐습니다" : reason)
         }
         return .found(candidates[pick - 1], reason: reason)
@@ -323,6 +421,10 @@ enum SessionFinder {
         executable: String = QuickSessionPolicy.claudeExecutablePath,
         completion: @escaping (Outcome) -> Void
     ) {
+        if let local = localOutcome(query: query, candidates: candidates) {
+            completion(local)
+            return
+        }
         guard !candidates.isEmpty else {
             completion(.notFound(reason: "찾아볼 최근 대화가 없습니다"))
             return
@@ -380,7 +482,11 @@ extension SessionFinder {
     /// 지금 어느 창에서든 탭으로 떠 있는 대화들.
     @MainActor
     static func openSessionIDs() -> Set<String> {
-        Set(FineWindowRegistry.shared.liveEntries().flatMap { $0.state.sessions.compactMap(\.resumableSessionID) })
+        Set(FineWindowRegistry.shared.liveEntries().flatMap { entry in
+            entry.state.sessions.compactMap { session in
+                session.resumableSessionID.map { "\(session.configuration.harness.rawValue):\($0)" }
+            }
+        })
     }
 
     /// 이미 열린 탭이면 그 창·탭으로 가고, 아니면 `state`의 창에서 이어서 연다.

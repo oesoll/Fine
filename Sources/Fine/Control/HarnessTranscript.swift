@@ -16,7 +16,7 @@ enum HarnessTranscript {
 
     static func messages(harness: QuickHarness, sessionID: String, limit: Int,
                          claudeDirectory: URL = QuickConversationScanner.defaultTranscriptsDirectory(),
-                         codexSessionsDirectory: URL = FinePaths.codexHome().appendingPathComponent("sessions"),
+                         codexSessionsDirectory: URL? = nil,
                          store: HarnessSessionStore = .local) -> [Message]? {
         let limit = min(500, max(0, limit))
         guard limit > 0 else { return [] }
@@ -25,8 +25,9 @@ enum HarnessTranscript {
             let file = claudeDirectory.appendingPathComponent("\(sessionID).jsonl")
             return recentMessages(in: file, limit: limit, using: claudeMessage)
         case .codex:
-            guard let file = codexRollout(sessionID: sessionID, in: codexSessionsDirectory) else { return nil }
-            return recentMessages(in: file, limit: limit, using: codexMessage)
+            let root = codexSessionsDirectory ?? store.codexSessionsDirectory
+            let index = CodexHistory.index(in: root, ids: [sessionID])
+            return index[sessionID.lowercased()]?.messages(limit: limit)
         case .opencode:
             return store.openCodeMessages(sessionID: sessionID, limit: limit)
         case .omp:
@@ -86,34 +87,87 @@ enum HarnessTranscript {
         return Message(role: type, text: trimmed, timestamp: (obj["timestamp"] as? String).flatMap(parseDate))
     }
 
-    /// Codex rollout: event_msg의 user_message / agent_message.
-    private static func codexMessage(_ obj: [String: Any]) -> Message? {
-        guard let payload = obj["payload"] as? [String: Any], let type = payload["type"] as? String else { return nil }
-        let role: String
+    /// 모델 입력·출력(response_item)은 대화 외 문맥과 같은 발화의 사본을 포함한다.
+    /// 화면용 event_msg만 읽고, 시작과 완료가 모두 기록되는 항목은 완료 시 한 번만 센다.
+    static func codexMessage(_ obj: [String: Any]) -> Message? {
+        guard obj["type"] as? String == "event_msg",
+              let payload = obj["payload"] as? [String: Any],
+              let type = payload["type"] as? String else { return nil }
+        let role: String, text: String
         switch type {
-        case "user_message": role = "user"
-        case "agent_message": role = "assistant"
+        case "user_message", "agent_message":
+            guard let message = payload["message"] as? String else { return nil }
+            role = type == "user_message" ? "user" : "assistant"
+            text = message
+        case "item_completed":
+            guard let item = payload["item"] as? [String: Any],
+                  let kind = item["type"] as? String, kind == "UserMessage" || kind == "AgentMessage",
+                  let blocks = item["content"] as? [[String: Any]] else { return nil }
+            if kind == "AgentMessage", let phase = item["phase"] as? String,
+               phase != "commentary" && phase != "final_answer" { return nil }
+            role = kind == "UserMessage" ? "user" : "assistant"
+            text = blocks.compactMap { block -> String? in
+                guard let type = block["type"] as? String, type == "text" || type == "Text" else { return nil }
+                return block["text"] as? String
+            }.joined(separator: "\n")
         default: return nil
         }
-        guard let text = payload["message"] as? String else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return Message(role: role, text: trimmed, timestamp: (obj["timestamp"] as? String).flatMap(parseDate))
     }
 
-    /// `~/.codex/sessions/YYYY/MM/DD/rollout-<시각>-<id>.jsonl`. 날짜를 모르니 파일명 꼬리로 찾는다.
     static func codexRollout(sessionID: String, in directory: URL) -> URL? {
-        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
-                                                              options: [.skipsHiddenFiles]) else { return nil }
-        let suffix = "-\(sessionID).jsonl"
-        for case let file as URL in enumerator where file.lastPathComponent.hasSuffix(suffix)
-            && !file.lastPathComponent.hasPrefix("._") {
-            return file
-        }
-        return nil
+        CodexHistory.index(in: directory, ids: [sessionID])[sessionID.lowercased()]?.segments.last?.first?.url
     }
 
-    private typealias MessageParser = ([String: Any]) -> Message?
+    private static let timestampPrefix = Data("{\"timestamp\":\"".utf8)
+    private static let typePrefix = Data("\"type\":\"".utf8)
+    private static let nonEvents = ["response_item", "turn_context", "compacted"]
+        .map { Data(($0 + "\"").utf8) }
+    private static let payloadPrefix = Data("event_msg\",\"payload\":{\"type\":\"".utf8)
+    private static let noise = ["token_count", "item_started", "task_started", "task_complete",
+                                "exec_command_end", "exec_command_begin", "agent_reasoning"]
+        .map { Data(($0 + "\"").utf8) }
+
+    static func possibleCodexEvent(_ line: Data) -> Bool {
+        // Only skip an unambiguous top-level discriminator in the common wire layout.
+        // A user can quote any marker. Reordered or spaced JSON goes to the parser.
+        var fields = line.prefix(192)
+        if fields.starts(with: timestampPrefix) {
+            let stamp = fields.dropFirst(timestampPrefix.count)
+            guard let quote = stamp.firstIndex(of: 34), !stamp[..<quote].contains(92),
+                  stamp.dropFirst(quote - stamp.startIndex + 1).first == 44 else { return true }
+            fields = stamp[(quote + 2)...]
+        } else if fields.first == 123 {
+            fields = fields.dropFirst()
+        } else { return true }
+        guard fields.starts(with: typePrefix) else { return true }
+        let type = fields.dropFirst(typePrefix.count)
+        if type.starts(with: payloadPrefix) {
+            let payload = type.dropFirst(payloadPrefix.count)
+            return !noise.contains { payload.starts(with: $0) }
+        }
+        return !nonEvents.contains { type.starts(with: $0) }
+    }
+
+    /// Byte offsets of LF, retaining the original slice indexes. Avoid running
+    /// Swift's generic split over every byte of a multi-megabyte tool record.
+    static func newlines(in data: Data) -> [Int] {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return [] }
+            var indexes: [Int] = []
+            var start = 0
+            while start < raw.count, let ptr = memchr(base.advanced(by: start), 10, raw.count - start) {
+                let index = base.distance(to: UnsafeRawPointer(ptr))
+                indexes.append(data.startIndex + index)
+                start = index + 1
+            }
+            return indexes
+        }
+    }
+
+    typealias MessageParser = ([String: Any]) -> Message?
 
     private static func message(from line: Data, using parser: MessageParser) -> Message? {
         guard !line.isEmpty,

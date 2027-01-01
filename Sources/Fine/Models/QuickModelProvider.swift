@@ -1,17 +1,8 @@
 import Foundation
 
-enum QuickModelTier: String, CaseIterable, Identifiable {
+enum QuickModelTier {
     case connected
     case free
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .connected: "연결"
-        case .free: "무료"
-        }
-    }
 }
 
 enum QuickModelProvider: String, CaseIterable, Identifiable {

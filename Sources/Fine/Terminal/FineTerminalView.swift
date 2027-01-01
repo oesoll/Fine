@@ -18,6 +18,10 @@ final class FineTerminalView: NSView {
     static let statusHeight: CGFloat = 20
     static let statusBottom: CGFloat = 8
 
+    var statusText: String {
+        get { statusRail.text }
+        set { statusRail.text = newValue }
+    }
     var onStatusClick: (() -> Void)? {
         get { statusRail.onClick }
         set { statusRail.onClick = newValue }
@@ -279,7 +283,7 @@ final class TerminalStatusRail: NSView {
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         label.cell?.truncatesLastVisibleLine = true
-        label.attributedStringValue = NSAttributedString(string: text, attributes: [.kern: -0.05])
+        self.text = text
         addSubview(label)
         setAccessibilityElement(false)
         applyColors()
@@ -289,7 +293,13 @@ final class TerminalStatusRail: NSView {
 
     override var isFlipped: Bool { true }
 
-    var text: String { label.stringValue }
+    var text: String {
+        get { label.stringValue }
+        set {
+            label.attributedStringValue = NSAttributedString(string: newValue, attributes: [.kern: -0.05])
+            needsLayout = true
+        }
+    }
 
     override func layout() {
         super.layout()

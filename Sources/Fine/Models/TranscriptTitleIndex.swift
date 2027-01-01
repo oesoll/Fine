@@ -67,10 +67,15 @@ struct TranscriptTitleIndex {
                 try handle.seek(toOffset: entry.offset)
                 while entry.offset < length {
                     let count = min(Self.chunkSize, Int(length - entry.offset))
-                    guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { break }
-                    bytesRead += chunk.count
-                    entry.offset += UInt64(chunk.count)
-                    consume(chunk, into: &entry)
+                    // Drain Foundation temporaries before the next chunk, even on a long-lived queue.
+                    let advanced = try autoreleasepool {
+                        guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { return false }
+                        bytesRead += chunk.count
+                        entry.offset += UInt64(chunk.count)
+                        consume(chunk, into: &entry)
+                        return true
+                    }
+                    if !advanced { break }
                 }
             } catch { return entry.metadata }
         }

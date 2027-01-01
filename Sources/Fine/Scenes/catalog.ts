@@ -13,6 +13,7 @@ import * as scene11 from "./ascii-rest/pieces/storm-plains.ts";
 import * as scene12 from "./ascii-rest/pieces/taj-dawn.ts";
 import * as scene13 from "./ascii-rest/pieces/tokyo-rain.ts";
 import * as scene14 from "./ascii-rest/pieces/varanasi-ghats.ts";
+import * as ridge from "./oesoll-ridge.ts";
 import type { Piece } from "./ascii-rest/types.ts";
 export const scenes: Record<string, Piece> = {
   "alpine-dawn": scene0,
@@ -30,4 +31,5 @@ export const scenes: Record<string, Piece> = {
   "taj-dawn": scene12,
   "tokyo-rain": scene13,
   "varanasi-ghats": scene14,
+  "oesoll-ridge": ridge,
 };

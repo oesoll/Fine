@@ -66,6 +66,46 @@ final class HarnessTranscriptTests: XCTestCase {
         XCTAssertEqual(limited?.map(\.text), ["Done."])
     }
 
+    func testCodexCompletedMessagesSkipMirrorsAndInternalBlocks() {
+        let data = Data([
+            #"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context/>"}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"earlier"}}"#,
+            #"{"type":"response_item","payload":{"type":"message","role":"user","id":"model-input","content":[{"type":"input_text","text":"요청"}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_started","item":{"id":"u","type":"UserMessage","content":[{"type":"text","text":"요청"}]}}}"#,
+            #"{"timestamp":"1970-01-01T00:00:01.000Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"u","type":"UserMessage","content":[{"type":"text","text":" 요청 "},{"type":"image","text":"hidden"}]}}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","content":[{"type":"Text","text":"private"}]}}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"analysis","content":[{"type":"Text","text":"private"}]}}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","phase":"commentary","content":[{"type":"Text","text":"진행 중"}]}}}"#,
+            #"{"timestamp":"1970-01-01T00:00:02Z","type":"event_msg","payload":{"type":"item_completed","item":{"id":"a","type":"AgentMessage","phase":"final_answer","content":[{"type":"Text","text":"끝"},{"type":"Reasoning","text":"private"},{"type":"Text","text":"💬"}]}}}"#,
+            #"{"type":"response_item","payload":{"type":"message","id":"a","role":"assistant","content":[{"type":"output_text","text":"끝\n💬"}]}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":" "}]}}}"#,
+        ].joined(separator: "\n").utf8)
+        XCTAssertEqual(HarnessTranscript.parseCodex(data), [
+            .init(role: "user", text: "earlier", timestamp: nil),
+            .init(role: "user", text: "요청", timestamp: Date(timeIntervalSince1970: 1)),
+            .init(role: "assistant", text: "진행 중", timestamp: nil),
+            .init(role: "assistant", text: "끝\n💬", timestamp: Date(timeIntervalSince1970: 2)),
+        ])
+    }
+
+    func testCodexTailCountsRepeatedTurnsAcrossChunkBoundaries() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("codex-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let text = String(repeating: "한💬", count: 20_000)
+        let data = Data([
+            #"{"type":"event_msg","payload":{"type":"agent_message","message":"older"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"a","type":"AgentMessage","content":[{"type":"Text","text":"\#(text)"}]}}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"b","type":"UserMessage","content":[{"type":"text","text":"다음"}]}}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"id":"c","type":"UserMessage","content":[{"type":"text","text":"다음"}]}}}"#,
+            "{partial",
+        ].joined(separator: "\r\n").utf8)
+        try data.write(to: root.appendingPathComponent("rollout-test-abc.jsonl"))
+        let tail = HarnessTranscript.messages(harness: .codex, sessionID: "abc", limit: 3, codexSessionsDirectory: root)
+        XCTAssertEqual(tail?.map(\.role), ["assistant", "user", "user"])
+        XCTAssertEqual(tail?.map(\.text), [text, "다음", "다음"])
+    }
+
     func testOpenCodeLimitCountsMessagesAndJoinsTextParts() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("fine-transcript-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

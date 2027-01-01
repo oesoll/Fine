@@ -28,22 +28,47 @@ struct MirrorBlurTuner: NSViewRepresentable {
 
 final class MirrorBlurView: NSView {
     private var backdrop: CALayer?
+    private(set) var usesSystemMaterial = false
     private let baseLayer = CALayer()
     private var settings = (radius: 0.0, sharpEdge: 0.0, saturation: 1.0, brightness: 1.0, base: 1.0)
     private var mapWidth = 0
 
-    override init(frame: NSRect) {
+    override convenience init(frame: NSRect) {
+        self.init(frame: frame, systemMaterialOnly: false)
+    }
+
+    init(frame: NSRect, systemMaterialOnly: Bool) {
         super.init(frame: frame)
         wantsLayer = true
-        if let type = NSClassFromString("CABackdropLayer") as? CALayer.Type {
-            let layer = type.init()
-            layer.anchorPoint = .zero
-            self.layer?.addSublayer(layer)
-            backdrop = layer
+        guard !systemMaterialOnly,
+              let type = NSClassFromString("CABackdropLayer") as? CALayer.Type,
+              NSClassFromString("CAFilter") != nil else {
+            installSystemMaterial()
+            return
         }
+        let mirror = type.init()
+        mirror.anchorPoint = .zero
+        layer?.addSublayer(mirror)
+        backdrop = mirror
         baseLayer.anchorPoint = .zero
         baseLayer.compositingFilter = "lightenBlendMode"
         self.layer?.addSublayer(baseLayer)
+        setAccessibilityElement(false)
+    }
+
+    // Keep text readable even when an OS update removes the optional custom blur.
+    private func installSystemMaterial() {
+        guard !usesSystemMaterial else { return }
+        usesSystemMaterial = true
+        backdrop?.removeFromSuperlayer()
+        backdrop = nil
+        baseLayer.removeFromSuperlayer()
+        let material = NSVisualEffectView(frame: bounds)
+        material.material = .sidebar
+        material.blendingMode = .withinWindow
+        material.state = .active
+        material.autoresizingMask = [.width, .height]
+        addSubview(material)
         setAccessibilityElement(false)
     }
 
@@ -51,7 +76,13 @@ final class MirrorBlurView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func configure(radius: Double, sharpEdge: Double, saturation: Double, brightness: Double, base: Double) {
-        let next = (radius, sharpEdge, saturation, brightness, base)
+        guard !usesSystemMaterial else { return }
+        func bounded(_ number: Double, _ maximum: Double, fallback: Double) -> Double {
+            number.isFinite ? min(max(0, number), maximum) : fallback
+        }
+        let next = (bounded(radius, 128, fallback: 16), bounded(sharpEdge, 1, fallback: 0),
+                    bounded(saturation, 4, fallback: 1), bounded(brightness, 1, fallback: 0.5),
+                    bounded(base, 8, fallback: 0))
         guard next != settings else { return }
         settings = next
         mapWidth = 0
@@ -61,7 +92,9 @@ final class MirrorBlurView: NSView {
     override func layout() {
         super.layout()
         guard let backdrop else { return }
-        CATransaction.begin(); CATransaction.setDisableActions(true)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         backdrop.frame = bounds
         baseLayer.frame = bounds
         let b = settings.base
@@ -70,11 +103,14 @@ final class MirrorBlurView: NSView {
         let width = max(1, Int(bounds.width.rounded()))
         if width != mapWidth {
             mapWidth = width
-            backdrop.filters = [Self.variableBlur(settings.radius, map: rampImage(width: width)),
+            guard let blur = Self.variableBlur(settings.radius, map: rampImage(width: width)) else {
+                installSystemMaterial()
+                return
+            }
+            backdrop.filters = [blur,
                                 settings.saturation != 1 ? Self.filter("colorSaturate", ["inputAmount": settings.saturation]) : nil,
                                 settings.brightness != 1 ? Self.multiply(settings.brightness) : nil].compactMap { $0 }
         }
-        CATransaction.commit()
     }
 
     /// 블러 세기 지도: 왼쪽 끝 1 → 오른쪽 경계 sharpEdge(완만한 직선). 가변 블러는 알파를 세기로 읽는다 — 알파 전용
@@ -83,7 +119,7 @@ final class MirrorBlurView: NSView {
         var pixels = [UInt8](repeating: 0, count: width * 4)
         for x in 0..<width {
             let t = Double(x) / Double(max(1, width - 1))
-            let a = UInt8((1 - t * (1 - settings.sharpEdge)) * 255)
+            let a = UInt8(clamping: Int((1 - t * (1 - settings.sharpEdge)) * 255))
             for c in 0..<4 { pixels[x * 4 + c] = a }
         }
         guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
@@ -103,8 +139,10 @@ final class MirrorBlurView: NSView {
     }
 
     private static func variableBlur(_ radius: Double, map: CGImage?) -> NSObject? {
-        guard let map else { return filter("gaussianBlur", ["inputRadius": radius]) }
-        return filter("variableBlur", ["inputRadius": radius, "inputMaskImage": map, "inputNormalizeEdges": true])
+        if let map, let effect = filter("variableBlur", ["inputRadius": radius, "inputMaskImage": map, "inputNormalizeEdges": true]) {
+            return effect
+        }
+        return filter("gaussianBlur", ["inputRadius": radius])
     }
 
     /// 상의 색에 곱한다. 아주 약간 차갑게(파랑 쪽을 덜 낮춘다) — 음악 앱 사이드바의 푸른 기.

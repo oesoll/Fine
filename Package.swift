@@ -9,6 +9,11 @@ let terminal: Package.Dependency = FileManager.default.fileExists(atPath: siblin
     ? .package(path: "../GhosttyTerminal")
     : .package(url: "https://github.com/oesoll/GhosttyTerminal.git", from: "0.2.4")
 
+// A standalone clone can still use GhosttyTerminal 0.2.4, without DIRECT.
+let directSettings: [SwiftSetting] = FileManager.default.fileExists(atPath:
+    Context.packageDirectory + "/../GhosttyTerminal/Sources/GhosttyTerminal/DirectPTY.swift")
+    ? [.define("SEOL_DIRECT_INPUT")] : []
+
 let package = Package(
     name: "Fine",
     platforms: [.macOS("26.0")],
@@ -24,7 +29,8 @@ let package = Package(
             name: "Fine",
             dependencies: [.product(name: "GhosttyTerminal", package: "GhosttyTerminal")],
             path: "Sources/Fine",
-            resources: [.copy("Scenes"), .process("HarnessIcons.xcassets")]
+            resources: [.copy("Scenes"), .process("HarnessIcons.xcassets")],
+            swiftSettings: directSettings
         ),
         .executableTarget(name: "FineCLI", path: "Sources/FineCLI"),
         // 탭 셸을 LSUIElement 번들 이름으로 띄우는 도우미. package-app.sh가
@@ -33,7 +39,8 @@ let package = Package(
         .testTarget(
             name: "FineTests",
             dependencies: ["Fine", "FineCLI"],
-            path: "Tests/FineTests"
+            path: "Tests/FineTests",
+            swiftSettings: directSettings
         ),
     ]
 )

@@ -4,6 +4,24 @@ import XCTest
 @testable import Fine
 
 final class QuickSessionTitleTests: XCTestCase {
+    func testMetadataPollingStopsForResolvedHiddenHeldTabs() {
+        func delay(_ harness: QuickHarness, _ name: String?, visible: Bool = false,
+                   identified: Bool = true, age: TimeInterval = 60) -> TimeInterval? {
+            TerminalSession.identityPollDelay(harness: harness, heldName: name, identified: identified,
+                                              visible: visible, age: age)
+        }
+        for harness in [QuickHarness.claude, .codex, .freehand] {
+            XCTAssertNil(delay(harness, "tab"))
+            XCTAssertNil(delay(harness, "tab@remote", visible: true, identified: false))
+            XCTAssertEqual(delay(harness, "tab", visible: true), 30)
+            XCTAssertEqual(delay(harness, "tab", identified: false, age: 5), 2)
+            XCTAssertEqual(delay(harness, "tab", identified: false), 15)
+        }
+        XCTAssertEqual(delay(.codex, nil), 30)
+        XCTAssertNil(delay(.claude, nil, visible: true))
+        XCTAssertNil(delay(.opencode, "tab", visible: true))
+    }
+
     func testCodexIdentityParsesOpenRolloutPath() {
         let id = "66b557a0-8d77-4bb4-8816-913e80aac3ea"
         let output = "p123\nf46\nau\nn/Users/test/.codex/sessions/2026/09/09/rollout-2026-09-09T10-20-00-\(id).jsonl\n"
@@ -26,6 +44,31 @@ final class QuickSessionTitleTests: XCTestCase {
             record(new, access: "u") + record(new, access: "w")), new)
     }
 
+    func testHeldClaudeFollowsOnlyTheActiveBranchAndPersistsIt() throws {
+        let old = "a5365bb8-4cc7-47ab-8d9b-d1623eed003a"
+        let new = "2c3c6b60-ccb7-4e84-b894-5de3dbd850d4"
+        let tab = TerminalSession(name: "Lecture", launch: .resume(sessionId: old),
+                                  configuration: .defaultConfiguration(for: .claude))
+        var writes = 0
+        tab.setPersistenceHandler { writes += 1 }
+        func apply(_ active: String, status: String) throws {
+            let record = [["name":"lecture", "kind":"claude", "session":new, "active_session":active, "status":status]]
+            let data = try JSONSerialization.data(withJSONObject: record)
+            let row = try XCTUnwrap(SmSessionBridge.parseRows(String(decoding: data, as: UTF8.self)).first)
+            tab.applyMetadata(.init(id: new, title: nil), confirmedIdentity: row.activeSession)
+        }
+        try apply(old, status: "running")
+        try apply(new, status: "ended")
+        XCTAssertEqual(tab.snapshot().conversationID, old)
+        try apply(new, status: "running")
+        XCTAssertEqual(tab.snapshot().conversationID, new)
+        XCTAssertEqual(tab.currentLaunch, .resume(sessionId: new))
+        XCTAssertEqual(tab.name, "Lecture")
+        XCTAssertGreaterThan(writes, 0)
+        tab.applyMetadata(.init(id: old, title: "stale"))
+        XCTAssertEqual(tab.snapshot().conversationID, new)
+    }
+
     func testConfirmedCodexResumeSwitchUpdatesSnapshotAndNextLaunch() {
         let old = "66b557a0-8d77-4bb4-8816-913e80aac3ea"
         let new = "01a08539-e646-72a3-9d7d-1036add0f2d1"
@@ -35,7 +78,7 @@ final class QuickSessionTitleTests: XCTestCase {
         session.setPersistenceHandler { writes += 1 }
         session.applyMetadata(.init(id: new, title: "Latest"))
         XCTAssertEqual(session.resumableSessionID, old)
-        session.applyMetadata(.init(id: new, title: "Latest"), confirmedCodexIdentity: new)
+        session.applyMetadata(.init(id: new, title: "Latest"), confirmedIdentity: new)
         XCTAssertEqual(session.snapshot().conversationID, new)
         XCTAssertEqual(session.name, "Latest")
         XCTAssertEqual(session.currentLaunch, .resume(sessionId: new))
@@ -142,13 +185,26 @@ final class QuickSessionTitleTests: XCTestCase {
         withExtendedLifetime(cancellationSubscription) {}
     }
 
+    func testCodexCreatorAcrossDatabaseVersions() throws {
+        let fixture = try metadataFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let store = fixture.store
+        try executeSQL(store.codexDatabase, "INSERT INTO threads(id) VALUES ('abc')")
+        XCTAssertNil(store.codexCreator(sessionID: "abc"))
+        try executeSQL(store.codexDatabase, "ALTER TABLE threads ADD COLUMN creator_account_id TEXT; UPDATE threads SET creator_account_id='org'")
+        XCTAssertEqual(store.codexCreator(sessionID: "ABC"), .init(workspace: "org", user: nil))
+        try executeSQL(store.codexDatabase, "ALTER TABLE threads ADD COLUMN creator_user_id TEXT; UPDATE threads SET creator_user_id='second'")
+        XCTAssertEqual(store.codexCreator(sessionID: "abc"), .init(workspace: "org", user: "second"))
+        XCTAssertNil(store.codexCreator(sessionID: "other"))
+    }
+
     func testLatestResumePinsTheStoredConversationBeforeLaunch() throws {
         let fixture = try metadataFixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         try executeSQL(fixture.store.codexDatabase, """
             ALTER TABLE threads ADD COLUMN updated_at INTEGER;
             INSERT INTO threads VALUES ('old', '/tmp/cld', 1, 0, 'cli', '', '', '', 1);
-            INSERT INTO threads VALUES ('recent', '/tmp/cld', 2, 0, 'cli', '', '', '', 10);
+            INSERT INTO threads VALUES ('recent', '/tmp/cld', 2, 0, 'vscode', '', '', '', 10);
             INSERT INTO threads VALUES ('other', '/tmp/other', 3, 0, 'cli', '', '', '', 20);
             """)
         XCTAssertEqual(fixture.store.resolvingLatest(.resumeLatest, harness: .codex, workingDirectory: "/tmp/cld"), .resume(sessionId: "recent"))

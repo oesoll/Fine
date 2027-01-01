@@ -4,18 +4,29 @@ import SwiftUI
 /// Owns the entire padded row's mouse sequence. A SwiftUI Button consumes the
 /// drag gesture, and transparent NSViews otherwise drag this window's background.
 struct SessionRowInteraction: NSViewRepresentable {
-    let item: OpenSessionDrag
+    let windowID: UUID
+    var sessionID: UUID? = nil
     let title: String
     let onSelect: () -> Void
+    var onRename: (() -> Void)? = nil
+    var onHold: (() -> Void)? = nil
+    var onHolding: (Bool) -> Void = { _ in }
+    let makeMenu: () -> NSMenu
     let onDrop: (OpenSessionDrag, SessionInsertionEdge) -> Bool
     let onTarget: (SessionInsertionEdge?) -> Void
 
     func makeNSView(context: Context) -> SessionRowMouseView { SessionRowMouseView() }
 
     func updateNSView(_ view: SessionRowMouseView, context: Context) {
-        view.item = item
+        view.dropWindowID = windowID
+        view.item = sessionID.map { OpenSessionDrag(windowID: windowID, sessionID: $0) }
+        view.makeMenu = makeMenu
+        view.onRename = onRename
         view.title = title
         view.onSelect = onSelect
+        view.onHold = onHold
+        view.onHolding = onHolding
+        view.toolTip = sessionID == nil ? "클릭하여 접거나 펼치기 · 우클릭하여 이름 바꾸기" : "길게 눌러 새 폴더에 넣기"
         view.onDrop = onDrop
         view.onTarget = onTarget
         view.setAccessibilityLabel(title)
@@ -24,7 +35,16 @@ struct SessionRowInteraction: NSViewRepresentable {
 
 class SessionRowMouseView: NSView, NSDraggingSource {
     static let pasteboardType = NSPasteboard.PasteboardType("com.fine.open-session")
-    var item: OpenSessionDrag?
+    var item: OpenSessionDrag? {
+        didSet { if oldValue?.sessionID != item?.sessionID { endPress() } }
+    }
+    var dropWindowID: UUID?
+    var makeMenu: (() -> NSMenu)?
+    var onRename: (() -> Void)?
+    var onHold: (() -> Void)?
+    var onHolding: (Bool) -> Void = { _ in }
+    private var pendingHold: DispatchWorkItem?
+    private var holdingHint: DispatchWorkItem?
     var title = ""
     var onSelect: () -> Void = {}
     var onDrop: (OpenSessionDrag, SessionInsertionEdge) -> Bool = { _, _ in false }
@@ -48,21 +68,55 @@ class SessionRowMouseView: NSView, NSDraggingSource {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func accessibilityPerformPress() -> Bool { onSelect(); return true }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        endPress()
+        return makeMenu?()
+    }
+
     override func mouseDown(with event: NSEvent) {
+        endPress()
         mouseOrigin = convert(event.locationInWindow, from: nil)
+        guard item != nil, onHold != nil, event.clickCount == 1, !event.modifierFlags.contains(.control) else { return }
+        // Match the new-conversation button. Only a stationary first press can win over drag.
+        let hint = DispatchWorkItem { [weak self] in self?.onHolding(true) }
+        let hold = DispatchWorkItem { [weak self] in
+            guard let self, self.mouseOrigin != nil, self.window != nil else { return }
+            self.endPress()
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            self.onHold?()
+        }
+        holdingHint = hint
+        pendingHold = hold
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: hint)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: hold)
+    }
+
+    private func endPress() {
+        mouseOrigin = nil
+        holdingHint?.cancel()
+        pendingHold?.cancel()
+        if pendingHold != nil { onHolding(false) }
+        holdingHint = nil
+        pendingHold = nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { endPress() }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     override func mouseUp(with event: NSEvent) {
         guard mouseOrigin != nil else { return }
-        mouseOrigin = nil
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onSelect() }
+        endPress()
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        if event.clickCount == 2, let onRename { onRename() } else { onSelect() }
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let origin = mouseOrigin, let item else { return }
         let point = convert(event.locationInWindow, from: nil)
         guard hypot(point.x - origin.x, point.y - origin.y) >= 4 else { return }
-        mouseOrigin = nil
+        endPress()
         let pasteboardItem = NSPasteboardItem()
         guard let data = try? JSONEncoder().encode(item) else { return }
         pasteboardItem.setData(data, forType: Self.pasteboardType)
@@ -93,7 +147,7 @@ class SessionRowMouseView: NSView, NSDraggingSource {
     func droppedItem(from pasteboard: NSPasteboard) -> OpenSessionDrag? {
         guard let data = pasteboard.data(forType: Self.pasteboardType),
               let incoming = try? JSONDecoder().decode(OpenSessionDrag.self, from: data),
-              incoming.windowID == item?.windowID, incoming.sessionID != item?.sessionID else { return nil }
+              incoming.windowID == (item?.windowID ?? dropWindowID), incoming.sessionID != item?.sessionID else { return nil }
         return incoming
     }
 

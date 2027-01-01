@@ -12,6 +12,7 @@ enum QuickHarness: String, CaseIterable, Identifiable, Codable, Sendable {
     case agy
 
     var id: String { rawValue }
+    var supportsAccount: Bool { self == .freehand || self == .codex }
 
     var title: String {
         switch self {
@@ -161,7 +162,7 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
         self.modelID = modelID
         self.effort = effort
         self.proxyEnabled = proxyEnabled
-        self.account = harness == .freehand ? account : nil
+        self.account = harness.supportsAccount ? account : nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -213,12 +214,13 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
 
     var terminalStatus: String {
         if harness == .freehand {
-            return ["Freehand", account, isDefaultModel ? "기본" : modelID].compactMap { $0 }.joined(separator: " · ")
+            let login = account.map { id in FreehandAccount.available().first { $0.id == id }?.title ?? id }
+            return ["Freehand", login ?? "기본 로그인", isDefaultModel ? "기본" : modelID].joined(separator: " · ")
         }
         if harness == .codex {
-            return isDefaultModel
-                ? "Codex · 기본 앱 설정"
-                : "Codex · \(modelID)  /  effort \(effort.rawValue)"
+            let login = account.map { id in FreehandAccount.available(for: .codex).first { $0.id == id }?.title ?? id }
+            let model = isDefaultModel ? "기본 앱 설정" : "\(modelID)  /  effort \(effort.rawValue)"
+            return ["Codex", login, model].compactMap { $0 }.joined(separator: " · ")
         }
         if harness == .opencode {
             return isDefaultModel ? "OpenCode · 기본" : "OpenCode · \(modelID)"
@@ -280,7 +282,10 @@ struct QuickSessionConfiguration: Codable, Equatable, Sendable {
 }
 
 enum QuickComposerPreferences {
-    private static let accountKey = "quickComposer.freehand.account"
+    static func account(for harness: QuickHarness, from defaults: UserDefaults = .standard) -> String? {
+        guard harness.supportsAccount else { return nil }
+        return defaults.string(forKey: "quickComposer.\(harness.rawValue).account")
+    }
     private static let harnessKey = "quickComposer.harness"
     private static let modelKey = "quickComposer.modelID"
     private static let effortKey = "quickComposer.effort"
@@ -294,11 +299,17 @@ enum QuickComposerPreferences {
         }
         let harness = defaults.string(forKey: harnessKey)
             .flatMap(QuickHarness.init(rawValue:)) ?? .claude
+        // A saved composer preference can predate the removal of free aliases.
+        // Session restoration reads its own configuration and keeps the original ID.
+        if QuickModelOption(id: modelID, displayName: "", harness: harness).provider.tier == .free {
+            return QuickSessionConfiguration(harness: harness, modelID: "", effort: effort,
+                                             proxyEnabled: false, account: account(for: harness, from: defaults))
+        }
         return QuickSessionConfiguration(
             harness: harness,
             modelID: modelID,
             effort: effort,
-            proxyEnabled: defaults.bool(forKey: proxyKey), account: defaults.string(forKey: accountKey)
+            proxyEnabled: defaults.bool(forKey: proxyKey), account: account(for: harness, from: defaults)
         )
     }
 
@@ -306,7 +317,9 @@ enum QuickComposerPreferences {
         _ configuration: QuickSessionConfiguration,
         to defaults: UserDefaults = .standard
     ) {
-        if configuration.harness == .freehand { defaults.set(configuration.account, forKey: accountKey) }
+        if configuration.harness.supportsAccount {
+            defaults.set(configuration.account, forKey: "quickComposer.\(configuration.harness.rawValue).account")
+        }
         defaults.set(configuration.harness.rawValue, forKey: harnessKey)
         defaults.set(configuration.modelID, forKey: modelKey)
         defaults.set(configuration.effort.rawValue, forKey: effortKey)
@@ -361,6 +374,14 @@ final class QuickModelCatalog: ObservableObject {
 
     private let endpoint: URL
     private var refreshTask: Task<Void, Never>?
+    static let refreshInterval: Duration = .seconds(180)
+    private var lastRequest: ContinuousClock.Instant?
+
+    // Returning to Home should not spawn another catalog process or cancel an in-flight one.
+    func needsRefresh(for harness: QuickHarness, now: ContinuousClock.Instant = .now) -> Bool {
+        guard self.harness == harness, let lastRequest else { return true }
+        return !isLoading && now - lastRequest >= Self.refreshInterval
+    }
 
     init(endpoint: URL = URL(string: "http://127.0.0.1:4141/v1/models?limit=1000")!) {
         self.endpoint = endpoint
@@ -373,27 +394,29 @@ final class QuickModelCatalog: ObservableObject {
 
     func refresh(harness: QuickHarness = .claude) {
         refreshTask?.cancel()
+        lastRequest = .now
+        if self.harness != harness {
+            models = harness == .claude ? Self.claudeFallbackModels : [.defaultOption(for: harness)]
+            routerAvailable = false
+        }
         self.harness = harness
         isLoading = true
         switch harness {
         case .claude:
             refreshClaude()
-        case .freehand:
-            routerAvailable = false
-            models = [.defaultOption(for: .freehand)] + CodexModelDiscovery.discover().map { model in
-                QuickModelOption(id: model.id, displayName: model.displayName,
-                                 supportedEfforts: model.supportedEfforts.filter { $0 != .ultra && $0 != .minimal },
-                                 harness: .freehand)
-            }
-            isLoading = false
-        case .codex:
+        case .freehand, .codex:
             routerAvailable = false
             refreshTask = Task { [weak self] in
                 let discovered = await Task.detached(priority: .utility) {
                     CodexModelDiscovery.discover()
                 }.value
                 guard !Task.isCancelled else { return }
-                self?.models = [.defaultOption(for: .codex)] + discovered
+                let options = harness == .codex ? discovered : discovered.map { model in
+                    QuickModelOption(id: model.id, displayName: model.displayName,
+                                     supportedEfforts: model.supportedEfforts.filter { $0 != .ultra && $0 != .minimal },
+                                     harness: .freehand)
+                }
+                self?.models = [.defaultOption(for: harness)] + options
                 self?.isLoading = false
             }
         case .omp:
@@ -406,7 +429,6 @@ final class QuickModelCatalog: ObservableObject {
     }
 
     private func refreshAgy() {
-        models = [.defaultOption(for: .agy)]
         routerAvailable = false
         refreshTask = Task { [weak self] in
             let discovered = await Task.detached(priority: .utility) {
@@ -419,7 +441,6 @@ final class QuickModelCatalog: ObservableObject {
     }
 
     private func refreshOmp() {
-        models = [.defaultOption(for: .omp)]
         routerAvailable = false
         refreshTask = Task { [weak self] in
             let discovered = await Task.detached(priority: .utility) {
@@ -432,7 +453,6 @@ final class QuickModelCatalog: ObservableObject {
     }
 
     private func refreshOpenCode() {
-        models = [.defaultOption(for: .opencode)]
         routerAvailable = false
         refreshTask = Task { [weak self] in
             let discovered = await Task.detached(priority: .utility) {
@@ -460,7 +480,10 @@ final class QuickModelCatalog: ObservableObject {
                       (200..<300).contains(http.statusCode) else {
                     throw URLError(.badServerResponse)
                 }
-                let discovered = try Self.decodeModels(data)
+                let discovered = try await Task.detached(priority: .utility) {
+                    try Self.decodeModels(data)
+                }.value
+                guard !Task.isCancelled else { return }
                 guard !discovered.isEmpty else {
                     throw URLError(.cannotParseResponse)
                 }
@@ -470,7 +493,7 @@ final class QuickModelCatalog: ObservableObject {
                     ClaudeCLIModelDiscovery.discover()
                 }.value
                 guard !Task.isCancelled else { return }
-                self?.models = Self.claudeFallbackModels + stock + discovered.filter { $0.provider != .claude }
+                self?.models = Self.claudeFallbackModels + stock + discovered.filter { $0.provider != .claude && $0.provider.tier == .connected }
                 self?.routerAvailable = true
             } catch {
                 guard !Task.isCancelled else { return }

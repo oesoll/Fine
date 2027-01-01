@@ -8,6 +8,8 @@ struct QuickHomeBackdrop: View {
     var bleed: CGFloat = 0
     /// 대화 탭 뒤: 장면 전체를 흐린다.
     var blurAll = false
+    var pausePlayback = false
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     /// 접힌 사이드바가 겹쳐 나온 폭 — 번짐(bleed)과 같이 그 밑을 흐린다.
     var overlay: CGFloat = 0
     /// 감상 모드로 사이드바가 빠졌다. 흐릴 띠가 없다.
@@ -18,6 +20,10 @@ struct QuickHomeBackdrop: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     static let paper = FinePalette.light.base
+
+    static func needsPlayer(behindTerminal: Bool, reduceMotion: Bool, lowPower: Bool) -> Bool {
+        !behindTerminal && !reduceMotion && !lowPower
+    }
 
     var body: some View {
         let theme: HomeSceneTheme = colorScheme == .dark ? .dark : .light
@@ -43,7 +49,7 @@ struct QuickHomeBackdrop: View {
                 if background == .photo && !reduceTransparency {
                     // 사진 장면은 사이드바 밑에서 따로 흐리지 않는다. 흐린 사본을 하나 더 그리면
                     // 20fps 캔버스가 둘이 된다 — 가벼움이 먼저다. 반투명 막만으로 비친다.
-                    NightSceneView(reduceMotion: reduceMotion || blurAll, theme: theme)
+                    NightSceneView(reduceMotion: reduceMotion || blurAll || pausePlayback || lowPower, theme: theme)
                         .blur(radius: blurAll ? 10 : 0, opaque: true)
                         .transition(.opacity)
                 }
@@ -55,8 +61,8 @@ struct QuickHomeBackdrop: View {
                                 .saturation(blurAll ? 1.2 : 1)
                                 .blur(radius: blurAll ? 10 : 0, opaque: blurAll)
                         }
-                        if !blurAll {
-                            OriginalASCIISceneView(scene: scene, reduceMotion: reduceMotion,
+                        if Self.needsPlayer(behindTerminal: blurAll, reduceMotion: reduceMotion, lowPower: lowPower) {
+                            OriginalASCIISceneView(scene: scene, reduceMotion: pausePlayback,
                                                    blurBand: isCard || sidebarHidden ? 0 : overlay,
                                                    onPresented: onScenePresented)
                         }
@@ -101,6 +107,9 @@ struct QuickHomeBackdrop: View {
             .animation(reduceMotion ? nil : .timingCurve(0.23, 1, 0.32, 1, duration: 0.22), value: background == .photo)
         }
         .clipped().allowsHitTesting(false).accessibilityHidden(true)
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
     }
 }
 
@@ -126,14 +135,13 @@ private struct HomeCardFrame: PreferenceKey {
 
 struct QuickHomePresentation<Content: View>: View {
     var openTabs: [String]
-    var shortcutsEnabled: Bool
+    var isComposerPickerPresented: Bool
     @Binding var isBackgroundPickerPresented: Bool
     @ObservedObject var backgrounds: HomeBackgroundSettings
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.homeArtworkBleed) private var bleed
-    @Environment(\.homeInBackground) private var inBackground
     @Environment(\.homeSidebarOverlay) private var sidebarOverlay
     @Environment(\.homeImmersive) private var immersive
     @State private var contentFrame = CGRect.zero
@@ -143,14 +151,15 @@ struct QuickHomePresentation<Content: View>: View {
     @State private var cardFrame = CGRect.zero
     @State private var presentedBackground: HomeBackground?
 
-    /// 대화 탭 뒤에 있거나 감상 모드면 홈의 UI는 숨는다. 장면은 남는다.
-    private var contentHidden: Bool { inBackground || immersive.wrappedValue }
+    private var contentHidden: Bool { immersive.wrappedValue }
 
-    init(openTabs: [String] = [], shortcutsEnabled: Bool = true,
+    private var pickerOpen: Bool { isComposerPickerPresented || isBackgroundPickerPresented }
+
+    init(openTabs: [String] = [], isComposerPickerPresented: Bool = false,
          isBackgroundPickerPresented: Binding<Bool> = .constant(false),
          backgrounds: HomeBackgroundSettings? = nil, @ViewBuilder content: () -> Content) {
         self.openTabs = openTabs
-        self.shortcutsEnabled = shortcutsEnabled
+        self.isComposerPickerPresented = isComposerPickerPresented
         _isBackgroundPickerPresented = isBackgroundPickerPresented
         self.backgrounds = backgrounds ?? .shared
         self.content = content()
@@ -164,7 +173,7 @@ struct QuickHomePresentation<Content: View>: View {
         let contrastBackground = background.isPanorama && background.scene != nil
             ? (presentedBackground ?? background) : background
         GeometryReader { geometry in
-            let inset: CGFloat = geometry.size.width < 620 ? 24 : 48
+            let inset: CGFloat = geometry.size.width < 400 ? 12 : geometry.size.width < 620 ? 24 : 48
             ScrollView(.vertical) {
                 VStack(spacing: smallScene ? 20 : 26) {
                     // 작은 상태 한 줄 → 큰 문장. 상태는 위에서 작게 말하고, 문장이 화면의 주인이다.
@@ -182,7 +191,7 @@ struct QuickHomePresentation<Content: View>: View {
                     .accessibilityElement(children: .combine)
 
                     if smallScene {
-                        let width = min(720, max(240, (geometry.size.height - 420) * 2),
+                        let width = min(FineTheme.homeContentWidth, max(240, (geometry.size.height - 420) * 2),
                                         max(0, geometry.size.width - inset * 2))
                         Color.clear
                             .frame(width: width, height: width / 2)
@@ -198,10 +207,10 @@ struct QuickHomePresentation<Content: View>: View {
                             contentFrame = $0
                         }
                 }
-                .frame(maxWidth: 720)
+                .frame(maxWidth: FineTheme.homeContentWidth)
                 .padding(.horizontal, inset)
                 .padding(.top, smallScene ? 24 : 64)
-                .padding(.bottom, smallScene ? 42 : (geometry.size.height > 620 ? 112 : 48))
+                .padding(.bottom, smallScene ? 42 : (geometry.size.height > 620 ? 112 : 64))
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height)
                 // 배경을 한 번 누르면 감상 모드. 입력창 언저리를 누른 손은 숨기지 않는다.
                 .contentShape(Rectangle())
@@ -211,15 +220,15 @@ struct QuickHomePresentation<Content: View>: View {
                 }
             }
             .scrollIndicators(.hidden)
-            .disabled(isBackgroundPickerPresented)
-            .accessibilityHidden(isBackgroundPickerPresented)
+            .disabled(pickerOpen)
+            .accessibilityHidden(pickerOpen)
             // 장면은 홈 영역 왼쪽 밖, 사이드바 밑까지 번진다 — 반투명한 사이드바 너머로 비친다.
             .opacity(contentHidden ? 0 : 1)
             .offset(y: immersive.wrappedValue && !reduceMotion ? 8 : 0)
             .allowsHitTesting(!contentHidden)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: contentHidden)
             .background(QuickHomeBackdrop(selection: background, cardFrame: cardFrame, bleed: bleed,
-                                          blurAll: inBackground, overlay: sidebarOverlay,
+                                          pausePlayback: pickerOpen, overlay: sidebarOverlay,
                                           sidebarHidden: immersive.wrappedValue, onScenePresented: { scene in
                 guard background.scene == scene, presentedBackground != background else { return }
                 presentedBackground = background
@@ -227,7 +236,7 @@ struct QuickHomePresentation<Content: View>: View {
             .coordinateSpace(name: "homeArtwork")
             .environment(\.homeArtwork, HomeArtworkContext(background: contrastBackground, theme: theme,
                 size: geometry.size, bleed: bleed, reducedTransparency: reduceTransparency,
-                pickerOpen: isBackgroundPickerPresented))
+                pickerOpen: pickerOpen))
             .animation(reduceMotion ? nil : .spring(response: 0.4, dampingFraction: 1), value: smallScene)
             .onPreferenceChange(HomeCardFrame.self) { cardFrame = $0 }
         }
@@ -244,21 +253,18 @@ struct QuickHomePresentation<Content: View>: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: contentHidden)
         }
         .background(HomeShortcutMonitor(
-            isEnabled: shortcutsEnabled && !isBackgroundPickerPresented && !contentHidden,
+            isEnabled: !pickerOpen && !contentHidden,
             onStep: { backgrounds.cycle($0, for: theme, hasPhoto: HomeSceneLibrary.sceneURL(for: theme) != nil) },
             onPresent: { isBackgroundPickerPresented = true }
         ).frame(width: 0, height: 0))
         .fineOverlay(isPresented: $isBackgroundPickerPresented) {
             HomeBackgroundPicker(theme: theme, settings: backgrounds, isPresented: $isBackgroundPickerPresented)
         }
-        .onChange(of: inBackground, initial: true) { _, behindTerminal in
-            if !behindTerminal { greetings.refreshIfNeeded(conversations: scanner.conversations, openTabs: openTabs) }
-        }
         .onChange(of: background) { _, next in
             if next.scene == nil || !next.isPanorama { presentedBackground = next }
         }
-        .onChange(of: scanner.conversations) { _, list in
-            if !inBackground { greetings.refreshIfNeeded(conversations: list, openTabs: openTabs) }
+        .onChange(of: scanner.conversations, initial: true) { _, list in
+            greetings.refreshIfNeeded(conversations: list, openTabs: openTabs)
         }
     }
 }
@@ -272,7 +278,6 @@ struct QuickHomeComposer<Controls: View>: View {
     var flash = 0
     @FocusState private var isPromptFocused: Bool
     @Environment(\.homeArtwork) private var artwork
-    @Environment(\.homeInBackground) private var inBackground
     @Environment(\.homeImmersive) private var immersive
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
@@ -319,16 +324,13 @@ struct QuickHomeComposer<Controls: View>: View {
         }
         .overlay { flashRing }
         .onAppear { isPromptFocused = true }
-        .onChange(of: artwork.pickerOpen) { _, open in isPromptFocused = !open }
-        // 대화 탭 뒤로 물러나거나 감상 모드로 숨으면 입력을 놓는다 — 숨은 입력칸이 키를
-        // 가로채지 않게. 돌아오면 다시 입력을 받는다.
-        .onChange(of: inBackground) { _, hidden in isPromptFocused = !hidden }
+        .onChange(of: artwork.pickerOpen) { _, open in isPromptFocused = !open && !immersive.wrappedValue }
         .onChange(of: immersive.wrappedValue) { _, hidden in isPromptFocused = !hidden }
         .environment(\.finePalette, palette)
     }
 
     private var palette: FinePalette { .resolve(colorScheme) }
-    static var cornerRadius: CGFloat { 20 }
+    static var cornerRadius: CGFloat { FineTheme.composerCornerRadius }
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous) }
 
     /// 한 번 켜졌다 꺼지는 테두리. 켜진 채로 두면 모드 표시가 아니라 경고처럼 읽힌다 —
@@ -431,7 +433,7 @@ enum HomeCardStyle {
     }
 }
 
-/// Prefer a single row, then move harness selection above model controls.
+/// Group account with harness and give the model its own row before an action is squeezed.
 /// Measuring ideal widths also handles long model names without device guesses.
 struct QuickHomeControls<Harness: View, Options: View, Send: View>: View {
     @ViewBuilder var harness: Harness
@@ -462,18 +464,6 @@ struct QuickHomeControls<Harness: View, Options: View, Send: View>: View {
 }
 
 
-private extension View {
-    /// 조건부로 한 겹으로 합친다. `.disabled`는 상호작용만 막을 뿐 그리기에는 영향이 없다.
-    @ViewBuilder
-    func flattenedWhenStatic(_ flatten: Bool) -> some View {
-        if flatten {
-            drawingGroup(opaque: false, colorMode: .nonLinear)
-        } else {
-            self
-        }
-    }
-}
-
 /// 우하단의 배경 칩. 지금 배경의 이름을 말해 주고, 누르면 고르는 창이 열린다.
 /// ascii.rest 장면이면 원작으로 가는 링크를 같은 알약 안에 붙인다 — 따로 떠 있는 고정폭 글자는
 /// 화면의 다른 글자와 목소리가 달랐다.
@@ -485,7 +475,7 @@ struct HomeBackgroundChip: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        let credit = showsCredit ? background.scene : nil
+        let credit = showsCredit ? background.scene?.sourceURL : nil
         HStack(spacing: 0) {
             Button(action: onOpen) {
                 HStack(spacing: 6) {
@@ -504,11 +494,11 @@ struct HomeBackgroundChip: View {
             .accessibilityLabel("홈 배경 바꾸기")
             .accessibilityValue(background.title)
 
-            if let scene = credit {
+            if let credit {
                 Rectangle()
                     .fill(.primary.opacity(0.14))
                     .frame(width: 1, height: 12)
-                Link(destination: scene.sourceURL) {
+                Link(destination: credit) {
                     Text("ascii.rest")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -518,7 +508,7 @@ struct HomeBackgroundChip: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.finePress)
-                .help("원작 \(scene.title) — ascii.rest")
+                .help("원작 \(background.scene?.title ?? background.title) — ascii.rest")
             }
         }
         .foregroundStyle(.primary.opacity(0.82))

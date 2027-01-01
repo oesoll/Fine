@@ -119,7 +119,8 @@ enum QuickSessionPolicy {
     static func launchCommand(
         for launch: QuickLaunch,
         configuration: QuickSessionConfiguration = .default,
-        usesWrapper: Bool = usesCcvWrapper
+        usesWrapper: Bool = usesCcvWrapper,
+        switchFreehandAccount: Bool = false
     ) -> String {
         switch configuration.harness {
         case .claude:
@@ -133,7 +134,7 @@ enum QuickSessionPolicy {
         case .omp:
             return ompLaunchCommand(for: launch, configuration: configuration)
         case .freehand:
-            let words = ["peer", "run", "freehand"] + Freehand.arguments(launch, configuration)
+            let words = ["peer", "run", "freehand"] + Freehand.arguments(launch, configuration, switchAccount: switchFreehandAccount)
             return "exec " + words.map(TerminalSession.shellQuoted).joined(separator: " ")
         case .agy:
             return agyLaunchCommand(for: launch, configuration: configuration)
@@ -271,7 +272,8 @@ enum QuickSessionPolicy {
     static func environment(
         for launch: QuickLaunch,
         configuration: QuickSessionConfiguration = .default,
-        codexAccount: FineCodexAccount = .current
+        codexAccount: FineCodexAccount = .current,
+        pinnedCodex: [String: String]? = nil
     ) -> [String: String] {
         var environment = [
             "FINE_CCV": ccvExecutablePath.replacingOccurrences(of: "\0", with: ""),
@@ -286,7 +288,8 @@ enum QuickSessionPolicy {
             environment["CCV_PROXY"] = configuration.usesProxy ? "1" : "0"
         }
         if configuration.harness == .codex {
-            environment.merge(codexAccount.environment(for: launch)) { _, account in account }
+            let route = pinnedCodex ?? codexAccount.resolvedEnvironment(configuration.account, launch: launch)
+            if let route { environment.merge(route) { _, chosen in chosen } }
         }
         switch launch {
         case .blank:
@@ -308,9 +311,15 @@ enum QuickSessionPolicy {
     static func applyingEnvironment(
         _ base: [String: String],
         launch: QuickLaunch,
-        configuration: QuickSessionConfiguration
+        configuration: QuickSessionConfiguration,
+        pinnedCodex: [String: String]? = nil
     ) -> [String: String] {
         var result = base
+        if configuration.harness == .codex, configuration.account != nil || pinnedCodex?["CODEX_QUOTA_ROUTE_OFF"] == "1" {
+            for key in ["OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_AUTH_FILE", "CODEX_HOME", "CODEX_SQLITE_HOME", "CODEX_QUOTA_ROUTE_OFF"] {
+                result.removeValue(forKey: key)
+            }
+        }
         let home = FinePaths.home.path
         let requiredPaths = [
             home + "/.local/bin", "/opt/homebrew/bin",
@@ -333,7 +342,7 @@ enum QuickSessionPolicy {
         result.removeValue(forKey: "ANTHROPIC_BASE_URL")
         result.removeValue(forKey: "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY")
         result.removeValue(forKey: "CCV_PROXY")
-        for (key, value) in environment(for: launch, configuration: configuration) {
+        for (key, value) in environment(for: launch, configuration: configuration, pinnedCodex: pinnedCodex) {
             result[key] = value
         }
         return result

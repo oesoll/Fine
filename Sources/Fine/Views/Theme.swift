@@ -11,8 +11,8 @@ enum FineTheme {
     static let iconFrame: CGFloat = 16
     static let compactControlHeight: CGFloat = 32
     static let compactControlRadius: CGFloat = 9
-    static let composerCornerRadius: CGFloat = 14
-    static let homeContentWidth: CGFloat = 680
+    static let composerCornerRadius: CGFloat = 20
+    static let homeContentWidth: CGFloat = 720
 
     // 여기 색들은 뷰마다 colorScheme을 읽지 않고 상수로 쓰인다. 그래서 값 자체가
     // 창의 외형을 따라 풀려야 한다 — 검정 5%는 어두운 바탕에서 보이지 않고,
@@ -28,7 +28,13 @@ enum FineTheme {
     static let pickerSelection = Color.adaptive(light: .white, dark: .white.opacity(0.11))
     static let overlayScrim = Color.adaptive(light: .black.opacity(0.06), dark: .black.opacity(0.32))
     static let overlayShadow = Color.adaptive(light: .black.opacity(0.14), dark: .black.opacity(0.5))
-    static let overlayCornerRadius: CGFloat = 12
+    static let overlayCornerRadius: CGFloat = 22
+    static let pickerWidth: CGFloat = 456
+    static let pickerRowRadius: CGFloat = 10
+    static let pickerAccent = Color.adaptive(
+        light: Color(red: 0.03, green: 0.38, blue: 0.48),
+        dark: Color(red: 0.55, green: 0.88, blue: 0.94)
+    )
     static let glassSheenTop = Color.white.opacity(0.30)
     static let glassSheenMiddle = Color.white.opacity(0.10)
     static let glassTintBottom = Color(nsColor: .windowBackgroundColor).opacity(0.08)
@@ -128,6 +134,7 @@ struct GlassSidebarBackground: View {
     var overArtwork = false
     /// 작업부 위에 겹쳐 뜬 사이드바. 밑이 바탕화면이 아니라 터미널이므로 바탕화면 유리는 쓸 수 없다.
     var floating = false
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -136,6 +143,14 @@ struct GlassSidebarBackground: View {
     var body: some View {
         if #available(macOS 26, *), LiquidSidebar.isActive(reduceTransparency: reduceTransparency, contrast: contrast) {
             LiquidSidebarGlass()
+                .overlay(alignment: .trailing) {
+                    // Keep the seam inside the sidebar, independent of the 10 pt drag target.
+                    Rectangle()
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.16))
+                        .frame(width: 1 / max(1, displayScale))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
         } else {
             materialSidebar
         }

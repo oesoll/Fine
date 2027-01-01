@@ -1,4 +1,4 @@
-// Fine's playback/transition adapter. All artwork and the renderer stay upstream originals.
+// Fine's playback/transition adapter. The local print shares the unmodified upstream renderer.
 import { mount } from "./ascii-rest/mount.ts";
 import { scenes } from "./catalog.ts";
 const canvas = document.querySelector<HTMLCanvasElement>("#scene")!;
@@ -24,7 +24,7 @@ const piece = () => ({
 });
 function paint() {
   stop = mount(canvas, piece(), { fps: playing ? source.meta.fps : 0 });
-  document.title = source.meta.name + " — ascii.rest";
+  document.title = source.meta.name + (name === "oesoll-ridge" ? " — oesoll" : " — ascii.rest");
 }
 function freezePresentation() {
   composite.width = canvas.width;

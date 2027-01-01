@@ -62,20 +62,19 @@ Korean text must remain legible without artificial uppercase transformation.
 - Base unit: 4 pt
 - Sidebar width: 248 pt
 - Window split gap: 0 pt
-- Divider: 0 pt in layout; the sidebar draws its edge inward
+- One physical pixel inside the trailing edge of the glass sidebar, with no layout gap
 - Sidebar content inset: 12 pt
 - Row height: 36 pt minimum
 - Row radius: 8 pt
-- Compact control radius: 7 pt
-- Home composer radius: 22 pt
+- Compact control radius: 9 pt
+- Home composer radius: 20 pt
 - Home content width: 720 pt maximum; 24–48 pt adaptive outer inset
 - Titlebar clearance: 40 pt
 - Terminal content inset: 12 pt block, 16 pt inline
 - Terminal status rail: 20 pt above an 8 pt bottom inset
 - Claude footer crop: one terminal row, replaced by the Fine status rail
-- Model switch popover: 330 pt wide, 16 pt internal padding
-- Home model picker: 500 pt wide, 320 pt high; 128 pt provider rail,
-  fixed header, and one internally scrolling model list
+- Model and account overlays fit the workspace up to 456 pt wide, with 16 pt outer insets
+- The home model picker grows with its rows to 376 pt high, then scrolls the list
 
 The app owns one fixed-height shell. Sidebar lists own their vertical scroll;
 the terminal owns the remaining workspace. The white workspace remains
@@ -85,17 +84,17 @@ edge-to-edge, while terminal glyphs sit inside a quiet reading inset.
 
 ### `FineSplitShell`
 
-Two columns with no gap: `GlassSidebar` at 248 pt, a one-point divider, and
-`WhiteWorkspace` filling the rest.
+The 248 pt sidebar meets the workspace directly. The inset line leaves the
+10 pt resize target and the width of the terminal untouched.
 
 States: home, live terminal, terminal error.
 
 ### `GlassSidebar`
 
-Native ultra-thin material extending behind the transparent titlebar. A
-three-stop luminance veil gives the glass visible depth without obscuring the
-wallpaper, and the right edge draws a one-point inner boundary without taking
-layout width. It contains the new-conversation action, open sessions, and
+Glass reflects the workspace beneath the transparent titlebar. Its trailing
+edge uses white at 18% in dark mode and black at 16% in light mode. If the
+custom blur filters are unavailable, AppKit provides the sidebar material.
+It contains the new-conversation action, open sessions, and
 recent transcripts. Harness marks use 12 pt glyphs inside 15 pt slots.
 
 States: normal, hover, selected, drop target.
@@ -110,49 +109,37 @@ single-pixel `selectedRim`. Close controls appear only on hover or selection.
 
 ### `WorkspaceComposer`
 
-One restrained white input surface with a hairline border. Model, effort,
-proxy, and send controls live on the same lower baseline. No floating card
-shadow and no decorative hero icon.
+The composer fits a single row of controls whenever their ideal widths allow.
+On narrower surfaces the harness and account stay together above the model
+and send controls. The keyboard hint yields space first. At the smallest
+window width with a 460 pt sidebar, both Find and Send still fit.
 
-States: empty, focused, ready, loading catalog, router offline.
+The message and search drafts belong to the window and live only in memory.
+Opening a conversation releases the home view. A late search result cannot
+navigate the user away from a newer selection. Returning to Home reuses the
+window's model catalog for up to three minutes. Manual refresh is immediate.
 
 ### `CompactControl`
 
-Text-first rounded rectangle with `controlFill`, 7 pt radius, 25 pt height.
-Hover increases fill slightly; active state uses ink.
-
-### `HarnessControl`
-
-A three-segment control at the head of the composer row: Claude, Codex, or OpenCode.
-It decides which command the terminal runs and which catalog the model picker
-shows. Codex launches its stock CLI without the Claude router. All harnesses
-use their explicit permission-skip launch option. Switching resets the model to
-that harness's default.
+Model and harness controls share a 32 pt height and 9 pt corner radius.
+Switching the harness resets the model to its terminal default.
 
 ### `ModelPickerPanel`
 
-A compact two-level selector instead of a single long menu. The fixed top
-segment separates connected/plan models from free-tier models and disappears
-when a catalog has only one tier. A narrow provider rail groups Claude, Codex,
-Kimi, Gemini, Alibaba, OpenRouter, and NVIDIA explicitly; only the selected
-provider's models scroll in the detail pane. Alibaba Free belongs to the free
-segment, while Alibaba Plan remains in the connected segment. OpenCode shows a
-single OpenCode rail entry with whatever `opencode.json` whitelists. Codex uses
-its installed model catalog and persists an explicit model/effort selection.
+Home and session controls share the same choice rows, model search and
+thinking-depth control. A check indicates the saved choice. Arrow keys
+move focus, Return chooses that row and Escape dismisses the overlay.
+The session form applies changes only on explicit restart.
 
-Every catalog starts with "기본 (터미널과 동일)": no model or effort flag, no
-router. That option is the terminal's plain `ccv -y`, `codex`, or `opencode`.
+Connected models are grouped in a provider menu. Search spans all providers
+and appears for multiple providers or more than eight models. Retired free
+aliases remain valid in saved conversations. Their former composer preferences
+resolve to the terminal default. Unavailable accounts require a new choice.
 
-The panel is presented as an in-window overlay (`FineOverlay`), never as an
-`NSPopover`. Two crash reports (2026-09-02, 2026-09-03) showed SwiftUI opening
-the popover inside `NSHostingView.layout()`, where AppKit rebuilt the window
-ordering group and a ViewBridge `NSRemoteView` observer threw. An overlay
-inside the existing window cannot reach that path. The scrim is 6% black,
-the card uses the workspace fill with the glass edge stroke, a 22 pt shadow,
-and dismisses on scrim click or Escape.
-
-States: connected tab, free tab, provider selected, model selected, empty
-provider, default option, keyboard focus.
+`FineOverlay` keeps presentation inside the window. Native popovers used
+to reorder windows during AppKit layout and could crash ViewBridge.
+Reduce Transparency and Increase Contrast use an opaque surface. Reduce
+Motion keeps only the fade.
 
 ### `WhiteTerminal`
 
@@ -240,19 +227,10 @@ white/black from the median luminance under it (the gap color of a dot field)
 and carries a soft wide halo instead of a hard outline. The bottom-right glass
 chip names the current background and credits ascii.rest.
 
-When the home background is a full-window scene (artwork mode), the scene is
-window-level: it bleeds under the sidebar (`homeArtworkBleed`) and stays alive
-behind conversation tabs (`homeInBackground` hides only the home content). The
-sidebar becomes a veil over it (base 55%/60% plus a faint even lift, no sheen),
-and the scene page blurs the sidebar band itself (`#sidebar-blur`, 6px) so one
-renderer animates both sides with no material tint. Behind a conversation the
-whole scene blurs (10px) and the terminal draws on a 60% black glass with a
-transparent xterm background and the dark role palette (`TerminalPalette.overArtwork`).
-The composer is clear glass with a faint tint; legibility comes from text that
-inverts with the measured luminance behind it plus an opposite-colour halo, not
-from a heavier tint. Composer controls take their surface from the glass's
-scheme (`fineControlSurface`), not the window's. Small Aurora, plain, and Reduce
-Transparency keep the opaque terminal and desktop-glass sidebar.
+Only a visible animated home scene needs a WebKit player. A picker pauses
+playback. Low Power Mode, Reduce Motion and terminal backgrounds use bundled
+still images. Reduce Transparency removes decorative scenes. The terminal
+uses libghostty with a dark backing over artwork.
 
 The sidebar collapses (toggle beside the appearance toggle, ⌃⌘S). It is one view
 moved by offset: collapsed it slides off the leading edge; a 6pt hot zone on the
@@ -302,7 +280,7 @@ without restoring the removed white/blue bloom.
 
 The headline and supporting sentence are centered above the composer. The
 composer remains bounded at 720 pt, with 22 pt text insets and a visible focus
-rim. Model controls use 30 pt height and the send button uses a 34 pt target.
+rim. Model controls use a 32 pt height.
 Harness selection moves onto its own row when the controls' ideal widths no
 longer fit. Session context sits below the composer, outside the control row.
 Short windows scroll the composition vertically; long prompts scroll within
@@ -371,23 +349,25 @@ follow the interface ink; no brand colors or raster images are used.
   title index; do not silently drop older summary records.
 - Native Codex/OpenCode queries use read-only SQLite cursors and stop after the
   requested number of valid titles, including past placeholder/empty titles.
-- Coalesce overlapping recent scans. Pause periodic file/database and model
-  catalog refreshes while all Fine windows are hidden; unresolved session IDs
-  may still be detected so restoration remains reliable.
-- Hidden terminal output crosses the WebKit bridge at 100 ms intervals. Visible
-  typing echoes remain immediate; active redraws keep existing 8 ms coalescing
-  and cursor/IME transaction guards. No CLI output is discarded. Large one-off
-  output buffers are released after delivery, and unchanged layouts skip refit.
-- Keep xterm's existing bounded scrollback and render only the selected terminal.
-  The CLI owns transcript loading; Fine does not load a second message history.
+- Coalesce overlapping recent scans. Stop the scan timer when no window shows
+  recents and no open session needs a title. Skip periodic scans while all
+  Fine windows are hidden.
+- Reuse the current harness's model catalog for three minutes when returning
+  home. An explicit refresh bypasses that interval.
+- Once a local sm conversation is identified, stop its metadata timer while
+  the tab is hidden. Recheck when the tab returns. Initial discovery stays
+  active so Fine can save the conversation ID for restoration.
+- libghostty renders terminal content with Metal. A hidden sm tab can detach
+  its live surface after ten minutes and keep the last scene for reattachment.
+  The CLI owns transcript loading.
+- Use a still image behind the terminal, in Low Power Mode and with Reduce
+  Motion. Pause the home scene while a picker covers it.
 
 ## Model selection polish
 
-Harness and model controls share a 30 pt height. A moving selection surface
-connects harness changes; picker presentation uses a restrained fade and scale.
-Single-provider catalogs omit the provider rail, large catalogs offer search,
-and model labels wrap to two lines. The composer uses a borderless glass surface.
-Reduce Motion removes decorative movement.
+Selection and keyboard focus remain independent in both pickers. Only the
+selected row has a check. Missing account and search failure states use
+actionable text. The composer keeps its transparent surface.
 
 Codex runtime resume identity follows the unique writable rollout in the PTY process
 group (including npm's native child). Read-only history and overlapping writers

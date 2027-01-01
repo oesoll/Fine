@@ -1,13 +1,8 @@
 import Darwin
 import Foundation
 
-/// peer-hold LEND(hold/PROTOCOL.md "Lending the PTY"): 이 맥에서 도는 sm 세션의 PTY 마스터를 빌려 탭의 표면이
-/// 직접 읽고 쓴다. 키와 출력이 `sm-session attach`·`peer-hold attach`·holder를 거치지 않는다(키 에코
-/// 0.048 ms → 0.006 ms, hold/tests/test_lend.py). holder는 제 사본을 쥐고 있어 앱이 죽어도 에이전트는 끊기지
-/// 않고, 표면이 보내는 사본(tee)으로 화면 모델·`sm tail --screen`·다른 화면을 이어 간다.
-///
-/// 시험 단계라 기본은 꺼짐: `defaults write com.seol.fine FineDirectPTY -bool YES`(또는 FINE_DIRECT_PTY=1).
-/// 남는 한계: 빌린 쪽이 살아 있는데 읽지 않으면(앱이 멈춤) 에이전트도 멈춘다 — 빌려준 fd는 되찾을 수 없다.
+/// Compatibility fixture for the original exclusive LEND/TEE experiment. Never
+/// selected by the app: a paused reader would also block the agent.
 final class HoldLease {
     let master: Int32
     let tee: Int32
@@ -16,10 +11,6 @@ final class HoldLease {
     private var teeOpen = true
 
     private static let lend: UInt8 = 7, copy: UInt8 = 8, giveBack: UInt8 = 9, lent: UInt8 = 15, output: UInt8 = 10
-
-    static var isEnabled: Bool {
-        ProcessInfo.processInfo.environment["FINE_DIRECT_PTY"] == "1" || UserDefaults.standard.bool(forKey: "FineDirectPTY")
-    }
 
     private init(master: Int32, tee: Int32, screenFile: String, control: Int32) {
         self.master = master

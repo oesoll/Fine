@@ -10,6 +10,7 @@ enum HomeSceneTheme: String, CaseIterable, Identifiable {
 }
 
 enum ASCIIScene: String, CaseIterable, Identifiable {
+    case oesollRidge = "oesoll-ridge"
     case mistyForest = "misty-forest", auroraFjord = "aurora-fjord"
     case alpineDawn = "alpine-dawn", oceanSunset = "ocean-sunset", nightCoast = "night-coast"
     case desertNight = "desert-night", lanternLake = "lantern-lake", kyotoDusk = "kyoto-dusk"
@@ -17,7 +18,9 @@ enum ASCIIScene: String, CaseIterable, Identifiable {
     case earthrise, marineDrive = "marine-drive", tajDawn = "taj-dawn", varanasiGhats = "varanasi-ghats"
     var id: String { rawValue }
     var title: String { rawValue.replacingOccurrences(of: "-", with: " ") }
-    var sourceURL: URL { URL(string: "https://ascii.rest/\(rawValue)/")! }
+    var sourceURL: URL? {
+        self == .oesollRidge ? nil : URL(string: "https://ascii.rest/\(rawValue)/")
+    }
     var thumbnailURL: URL? {
         Bundle.module.url(forResource: rawValue, withExtension: "png", subdirectory: "Scenes/previews")
     }
@@ -27,7 +30,7 @@ enum HomeBackground: String, CaseIterable, Identifiable {
     // Keep the original raw values so existing light/dark choices survive upgrades.
     case forest, aurora, alpineDawn, oceanSunset, nightCoast, desertNight, lanternLake
     case kyotoDusk, tokyoRain, stormPlains, deepReef, earthrise, marineDrive, tajDawn, varanasiGhats
-    case auroraWindow, photo, plain
+    case oesollRidge, auroraWindow, photo, plain
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -46,6 +49,7 @@ enum HomeBackground: String, CaseIterable, Identifiable {
         case .marineDrive: "마린 드라이브"
         case .tajDawn: "타지마할의 새벽"
         case .varanasiGhats: "바라나시의 강가"
+        case .oesollRidge: "오에솔의 능선"
         case .auroraWindow: "작은 오로라"
         case .photo: "내 사진"
         case .plain: "단색"
@@ -68,6 +72,7 @@ enum HomeBackground: String, CaseIterable, Identifiable {
         case .marineDrive: .marineDrive
         case .tajDawn: .tajDawn
         case .varanasiGhats: .varanasiGhats
+        case .oesollRidge: .oesollRidge
         case .photo, .plain: nil
         }
     }

@@ -120,11 +120,7 @@ struct FindTaskBar: View {
             AnyView(Image(systemName: "magnifyingglass")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary))
-        case .failed:
-            AnyView(Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.orange))
-        case .idle, .gathering, .asking:
+        case .idle, .gathering, .asking, .failed:
             nil
         }
     }

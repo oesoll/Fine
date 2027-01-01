@@ -86,11 +86,10 @@ enum CodexSessionResolver {
             let path = String(line.dropFirst())
             guard path.contains("/.codex/sessions/"),
                   path.hasSuffix(".jsonl"),
-                  let marker = path.range(of: "rollout-", options: .backwards)
+                  let candidate = CodexHistory.owner(of: URL(fileURLWithPath: path).lastPathComponent),
+                  UUID(uuidString: candidate) != nil
             else { continue }
-            let value = String(path[marker.upperBound...].dropLast(".jsonl".count))
-            let candidate = String(value.suffix(36))
-            if UUID(uuidString: candidate) != nil { candidates.insert(candidate.lowercased()) }
+            candidates.insert(candidate)
         }
         // Multiple writers can briefly overlap during /resume or a fork.
         // Retain the known identity until there is one unambiguous writer.

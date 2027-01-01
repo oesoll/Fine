@@ -30,10 +30,12 @@ private struct FineOverlayPresentation<OverlayContent: View>: ViewModifier {
             ZStack {
                 if isPresented {
                     FineOverlayContainer(isPresented: $isPresented, alignment: alignment, content: overlayContent)
-                        .transition(.opacity)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(
+                            scale: 0.98, anchor: alignment == .bottom ? .bottom : .center
+                        )))
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isPresented)
+            .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.28, dampingFraction: 1), value: isPresented)
         }
     }
 }
@@ -42,8 +44,22 @@ private struct FineOverlayContainer<Content: View>: View {
     @Binding var isPresented: Bool
     let alignment: Alignment
     let content: () -> Content
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var appeared = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: FineTheme.overlayCornerRadius, style: .continuous)
+    }
+
+    @ViewBuilder private var panel: some View {
+        if reduceTransparency || contrast == .increased {
+            shape.fill(FineTheme.workspace)
+        } else {
+            let tint = scheme == .dark ? HomeCardStyle.darkFill.opacity(0.52) : Color.white.opacity(0.44)
+            Color.clear.glassEffect(.regular.tint(tint), in: shape)
+        }
+    }
 
     var body: some View {
         ZStack(alignment: alignment) {
@@ -52,25 +68,15 @@ private struct FineOverlayContainer<Content: View>: View {
                 .onTapGesture { isPresented = false }
 
             content()
-                .background(
-                    RoundedRectangle(cornerRadius: FineTheme.overlayCornerRadius, style: .continuous)
-                        .fill(FineTheme.workspace)
-                )
-                .clipShape(
-                    RoundedRectangle(cornerRadius: FineTheme.overlayCornerRadius, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: FineTheme.overlayCornerRadius, style: .continuous)
-                        .stroke(FineTheme.glassEdge, lineWidth: 1)
-                )
+                .background { panel }
+                .clipShape(shape)
+                .overlay {
+                    shape.strokeBorder(contrast == .increased ? Color.primary.opacity(0.55) : FineTheme.glassEdge, lineWidth: 1).allowsHitTesting(false)
+                }
                 .shadow(color: FineTheme.overlayShadow, radius: 22, y: 10)
-                .scaleEffect(appeared || reduceMotion ? 1 : 0.98)
-                .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 1), value: appeared)
-                .padding(24)
+                .padding(16)
         }
-        .onAppear { appeared = true }
         .background(EscapeKeyMonitor { isPresented = false })
-        .transition(.opacity)
     }
 }
 

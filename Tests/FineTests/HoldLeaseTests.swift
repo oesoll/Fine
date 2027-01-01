@@ -64,6 +64,56 @@ final class HoldLeaseTests: XCTestCase {
         try XCTSkipUnless(GhosttyRuntime.shared.isAvailable, "libghostty did not initialise")
     }
 
+    #if SEOL_DIRECT_INPUT
+    func testDirectInputAndFrozenScreenUseRealHolder() throws {
+        try requireEngine()
+        let agent = try startAgent("import sys\nprint('DIRECT-READY',flush=True)\nfor line in sys.stdin:\n print('\\x1b[2J\\x1b[HHEADER\\x1b[26;1HACK-'+line.strip()+'\\x1b[27;1HINPUT>\\x1b[28;1HFOOTER',end='',flush=True)")
+        defer { agent.stop() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let sessions = root.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let env = ProcessInfo.processInfo.environment["SM_STATE"]
+        setenv("SM_STATE", root.path, 1)
+        defer { if let env { setenv("SM_STATE", env, 1) } else { unsetenv("SM_STATE") } }
+        let record = try JSONSerialization.data(withJSONObject:["name":"test-direct", "hold":agent.socket])
+        try record.write(to: sessions.appendingPathComponent("test-direct.json"))
+        XCTAssertTrue(wait { self.tail(agent.socket).contains("DIRECT-READY") })
+        let tab = FineTerminalView(palette: .quickDark, statusText: "test", harness: .claude, cropsFooterRow: true)
+        defer { tab.detach() }
+        let launch = TerminalSession.heldLaunch("test-direct", executable: "/usr/bin/false")
+        XCTAssertNil(TerminalSession.heldLaunch("test-direct@arch", executable: "/usr/bin/false").localSession)
+        let view = tab.start(launch)
+        XCTAssertTrue(view.write(Data("first\r".utf8)))
+        XCTAssertTrue(wait { (view.readText(lastLines: 50) ?? "").contains("ACK-first") })
+        XCTAssertNotNil(view.launch.adopted)
+        XCTAssertNil(view.launch.command)
+        XCTAssertEqual(status(agent.socket)["direct_input"] as? Bool, true)
+        XCTAssertEqual(status(agent.socket)["lent"] as? Bool, false)
+        XCTAssertTrue(tail(agent.socket).contains("ACK-first"))
+        tab.lower()
+        XCTAssertTrue(wait { self.status(agent.socket)["direct_input"] as? Bool == false })
+        XCTAssertTrue(sendThroughHolder(agent.socket, "hidden\r"))
+        XCTAssertTrue(wait { self.tail(agent.socket).contains("ACK-hidden") })
+        let next = tab.start(launch, covered: true)
+        XCTAssertTrue(tab.stage.scene === view)
+        tab.stage.revealWhenQuiet()
+        XCTAssertTrue(wait { !tab.stage.isCovered })
+        let restored = try XCTUnwrap(next.readText(lastLines: 30))
+        XCTAssertTrue(restored.hasSuffix("ACK-hidden\nINPUT>\nFOOTER"), restored)
+        XCTAssertTrue(next.write(Data("last\r".utf8)))
+        XCTAssertTrue(wait { self.tail(agent.socket).contains("ACK-last") })
+        tab.detach()
+        XCTAssertTrue(wait { self.status(agent.socket)["direct_input"] as? Bool == false })
+        XCTAssertEqual(kill(agent.child, 0), 0)
+        let cancelled = tab.start(launch)
+        tab.detach()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertFalse(cancelled.isProcessRunning)
+        XCTAssertEqual(status(agent.socket)["direct_input"] as? Bool, false)
+    }
+    #endif
+
     func testTheSocketComesFromTheSmRecordOnlyForLocalPtySessions() throws {
         let state = FileManager.default.temporaryDirectory.appendingPathComponent("hold-lease-\(UUID().uuidString)")
         let sessions = state.appendingPathComponent("sessions")

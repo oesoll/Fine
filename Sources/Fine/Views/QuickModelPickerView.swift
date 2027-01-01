@@ -1,311 +1,259 @@
 import SwiftUI
 
-struct QuickModelPickerView: View {
+/// The session catalog still knows how to resume retired aliases. They cannot enter a new choice.
+struct PickerCatalog {
     let models: [QuickModelOption]
+    let providers: [QuickModelProvider]
+
+    init(_ input: [QuickModelOption]) {
+        let connected = input.filter { $0.provider.tier == .connected }
+        models = connected
+        let included = Set(connected.map(\.provider))
+        providers = QuickModelProvider.allCases.filter(included.contains)
+    }
+
+    func matches(provider: QuickModelProvider, query: String) -> [QuickModelOption] {
+        let words = query.split(whereSeparator: \.isWhitespace)
+        if words.isEmpty { return models.filter { $0.provider == provider } }
+        return models.filter { model in
+            let haystack = "\(model.provider.title) \(model.displayName) \(model.id)"
+            return words.allSatisfy { haystack.localizedCaseInsensitiveContains(String($0)) }
+        }
+    }
+}
+
+struct QuickModelPickerView: View {
+    private let catalog: PickerCatalog
     @Binding var selectedModelID: String
     @Binding var isPresented: Bool
     let dismissOnSelect: Bool
     let onRefresh: (() -> Void)?
-    /// 모델과 깊이는 늘 같이 정해지는 값이다. 컴포저 줄에 따로 두면 자리만 차지하고
-    /// 둘의 관계가 보이지 않으므로 같은 패널에서 고르게 한다.
     var selectedEffort: Binding<QuickEffort>?
-    var isLoading: Bool = false
-
+    let isLoading: Bool
+    var harness: QuickHarness?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var tier: QuickModelTier
     @State private var provider: QuickModelProvider
     @State private var query = ""
+    // Keep one keyboard target even when lazily built rows scroll out of the view.
+    @FocusState private var listFocused: Bool
+    @State private var focusedID: String?
+    @FocusState private var editing: Bool
     @Namespace private var selection
 
     init(models: [QuickModelOption], selectedModelID: Binding<String>, isPresented: Binding<Bool>,
          dismissOnSelect: Bool = true, onRefresh: (() -> Void)? = nil,
-         selectedEffort: Binding<QuickEffort>? = nil, isLoading: Bool = false) {
-        self.models = models
+         selectedEffort: Binding<QuickEffort>? = nil, isLoading: Bool = false, harness: QuickHarness? = nil) {
+        let list = PickerCatalog(models)
+        catalog = list
         _selectedModelID = selectedModelID
         _isPresented = isPresented
         self.dismissOnSelect = dismissOnSelect
         self.onRefresh = onRefresh
         self.selectedEffort = selectedEffort
         self.isLoading = isLoading
-        let selected = models.first { $0.id == selectedModelID.wrappedValue }
-        let initial = selected?.provider ?? models.first?.provider ?? .claude
-        _tier = State(initialValue: initial.tier)
-        _provider = State(initialValue: initial)
+        self.harness = harness ?? models.first?.harness
+        let selected = list.models.first { $0.id == selectedModelID.wrappedValue }
+        _provider = State(initialValue: selected?.provider ?? list.providers.first ?? .claude)
     }
 
-    private var availableTiers: [QuickModelTier] {
-        QuickModelTier.allCases.filter { candidate in models.contains { $0.provider.tier == candidate } }
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var showsSearch: Bool { catalog.models.count > 8 || catalog.providers.count > 1 }
+    private var visibleModels: [QuickModelOption] { catalog.matches(provider: provider, query: query) }
+    private var currentModel: QuickModelOption? { catalog.models.first { $0.id == selectedModelID } }
+    private var effortChoices: [QuickEffort] {
+        guard let model = currentModel, !model.isAuto else { return [] }
+        return model.supportedEfforts
     }
-    private var providers: [QuickModelProvider] {
-        QuickModelProvider.allCases.filter { candidate in
-            candidate.tier == tier && models.contains { $0.provider == candidate }
-        }
-    }
-    private var visibleModels: [QuickModelOption] {
-        models.filter {
-            $0.provider == provider && (query.isEmpty || $0.displayName.localizedCaseInsensitiveContains(query)
-                || $0.id.localizedCaseInsensitiveContains(query))
-        }
-    }
+
     private var panelHeight: CGFloat {
-        let count = models.filter { $0.provider == provider }.count
-        let rows = max(2, min(7, count))
-        let effortRow: CGFloat = selectedEffort != nil ? 45 : 0
-        // 상한은 그대로 둔다. 깊이 행이 붙으면 목록이 한 줄 덜 보일 뿐,
-        // 패널이 최소 창을 넘지 않는 것이 먼저다.
-        return min(410, CGFloat(rows) * 44 + 76 + (availableTiers.count > 1 ? 44 : 0)
-                   + (models.count > 8 ? 40 : 0) + effortRow)
+        let rows = catalog.models.filter { $0.provider == provider }
+        let list = rows.prefix(8).reduce(CGFloat(10)) { total, model in
+            total + (model.isDefault || model.isAuto ? 50 : 36)
+        }
+        let footer: CGFloat = selectedEffort == nil || effortChoices.isEmpty ? 0 : 52
+        let controls: CGFloat = showsSearch ? 44 : 0
+        return min(376, max(84, list) + controls + footer + (dismissOnSelect ? 58 : 0))
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            if availableTiers.count > 1 {
-                HStack(spacing: 4) {
-                    ForEach(availableTiers) { candidate in
-                        Button { tier = candidate } label: {
-                            Text(candidate.title)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(tier == candidate ? .primary : .secondary)
-                                .padding(.horizontal, 14)
-                                .frame(height: 26)
-                                .background {
-                                    if tier == candidate {
-                                        Capsule().fill(FineTheme.controlFill)
-                                            .matchedGeometryEffect(id: "tier", in: selection)
-                                    }
-                                }
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(tier == candidate ? .isSelected : [])
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
-                .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 1), value: tier)
-            }
-            if models.count > 8 {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(.tertiary)
-                    TextField("모델 찾기", text: $query)
-                        .textFieldStyle(.plain).font(.system(size: 12))
-                        .accessibilityLabel("모델 검색")
-                    if !query.isEmpty {
-                        Button { query = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
-                        }.buttonStyle(.plain).help("검색 지우기")
-                    }
-                }
-                .padding(.horizontal, 10).frame(height: 30)
-                .background(FineTheme.pickerRailFill, in: RoundedRectangle(cornerRadius: 7))
-                .padding(.horizontal, 16).padding(.bottom, 10)
-            }
-            Rectangle().fill(FineTheme.divider).frame(height: 1)
-            HStack(spacing: 0) {
-                if providers.count > 1 {
-                    providerRail.frame(width: 126)
-                    Rectangle().fill(FineTheme.divider).frame(width: 1)
-                }
-                modelList.frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            effortSection
-        }
-        .frame(maxWidth: 500)
-        .frame(height: panelHeight)
-        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 1), value: panelHeight)
-        .background(FineTheme.workspace)
-        .onChange(of: tier) { _, _ in
-            if !providers.contains(provider), let first = providers.first { provider = first }
-            query = ""
-        }
-        .onChange(of: selectedModelID) { _, id in
-            guard let selected = models.first(where: { $0.id == id }) else { return }
-            tier = selected.provider.tier
-            provider = selected.provider
-        }
-        .onChange(of: models) { _, updated in
-            guard !updated.contains(where: { $0.provider == provider }), let first = updated.first else { return }
-            tier = first.provider.tier
-            provider = first.provider
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("모델 선택").font(.system(size: 14, weight: .semibold))
-                Text(isLoading ? "목록을 확인하고 있습니다" : "\(provider.title) · \(models.filter { $0.provider == provider }.count)개의 모델")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            if let onRefresh {
-                Button(action: onRefresh) {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .medium))
-                        .frame(width: 26, height: 26).contentShape(Rectangle())
-                }.buttonStyle(.plain).foregroundStyle(.secondary)
-                    .disabled(isLoading).help("모델 목록 새로고침")
-            }
             if dismissOnSelect {
-                Button { isPresented = false } label: {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
-                        .frame(width: 26, height: 26).contentShape(Rectangle())
-                }.buttonStyle(.plain).foregroundStyle(.secondary).help("모델 선택 닫기")
+                FinePickerHeader(title: "모델 선택", subtitle: harness?.title ?? "",
+                                 refreshLabel: "모델 목록 새로고침", onRefresh: onRefresh, isLoading: isLoading,
+                                 onClose: { isPresented = false }, harness: harness)
+            }
+            if showsSearch { searchBar }
+            modelList.layoutPriority(-1)
+            if let selectedEffort, !effortChoices.isEmpty { effortBar(selectedEffort) }
+        }
+        .frame(maxWidth: FineTheme.pickerWidth)
+        .frame(minHeight: 74, idealHeight: panelHeight, maxHeight: panelHeight)
+        .onChange(of: catalog.providers) { _, updated in
+            guard !updated.contains(provider), let first = updated.first else { return }
+            provider = currentModel?.provider ?? first
+        }
+        .onChange(of: currentModel?.id) {
+            if let currentModel {
+                provider = currentModel.provider
+                if !editing { focusedID = currentModel.id }
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 14)
+        .onChange(of: showsSearch) { if !showsSearch { query = "" } }
     }
 
-    private var providerRail: some View {
-        ScrollView {
-            VStack(spacing: 3) {
-                ForEach(providers) { candidate in
-                    Button { provider = candidate; query = "" } label: {
-                        Text(candidate.title)
-                            .font(.system(size: 11, weight: provider == candidate ? .semibold : .medium))
-                            .foregroundStyle(provider == candidate ? .primary : .secondary)
-                            .lineLimit(2).multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .background {
-                                if provider == candidate {
-                                    RoundedRectangle(cornerRadius: 7).fill(FineTheme.pickerSelection)
-                                        .matchedGeometryEffect(id: "provider", in: selection)
-                                }
-                            }
-                            .contentShape(Rectangle())
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("모델 검색", text: $query)
+                    .textFieldStyle(.plain).focused($editing)
+                    .onSubmit { if let first = visibleModels.first { select(first) } }
+                    .onKeyPress(.downArrow) {
+                        guard let first = visibleModels.first else { return .ignored }
+                        focusedID = first.id
+                        listFocused = true
+                        return .handled
                     }
-                    .buttonStyle(.plain).help(candidate.title)
-                    .accessibilityLabel("\(candidate.title) provider")
-                    .accessibilityAddTraits(provider == candidate ? .isSelected : [])
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }.buttonStyle(.plain).accessibilityLabel("검색 지우기")
                 }
-            }.padding(8)
+            }
+            .padding(.horizontal, 10).frame(height: 32)
+            .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10))
+            if catalog.providers.count > 1 {
+                Menu {
+                    ForEach(catalog.providers) { item in
+                        Button {
+                            provider = item
+                            query = ""
+                        } label: {
+                            if !searching && provider == item { Label(item.title, systemImage: "checkmark") }
+                            else { Text(item.title) }
+                        }
+                    }
+                } label: {
+                    Text(searching ? "전체" : provider.title).lineLimit(1)
+                }
+                .fixedSize().accessibilityLabel("제공사")
+            }
         }
-        .background(FineTheme.pickerRailFill)
-        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 1), value: provider)
+        .font(.system(size: 12.5))
+        .padding(.horizontal, 16).padding(.vertical, 5)
     }
 
-    private var modelList: some View {
-        Group {
-            if visibleModels.isEmpty {
-                VStack(spacing: 7) {
-                    Text(isLoading ? "모델을 불러오는 중…" : "표시할 모델이 없습니다")
-                        .font(.system(size: 12, weight: .medium))
-                    if !query.isEmpty { Text("다른 이름으로 검색해 보세요").font(.system(size: 11)).foregroundStyle(.secondary) }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+    private func detail(for model: QuickModelOption) -> String? {
+        if model.isDefault { return "터미널의 기본 설정 사용" }
+        if model.isAuto { return "질문에 맞춰 모델과 생각 깊이 선택" }
+        return searching && catalog.providers.count > 1 ? model.provider.title : nil
+    }
+
+    @ViewBuilder private var modelList: some View {
+        let models = visibleModels
+        if models.isEmpty {
+            Text(isLoading ? "모델을 불러오는 중…" : searching ? "일치하는 모델이 없습니다" : "사용 가능한 모델이 없습니다")
+                .font(.system(size: 13)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollViewReader { reader in
                 ScrollView {
-                    LazyVStack(spacing: 3) {
-                        ForEach(visibleModels) { model in
-                            ModelChoiceRow(model: model, selected: selectedModelID == model.id) { select(model) }
+                    LazyVStack(spacing: 2) {
+                        ForEach(models) { model in
+                            FinePickerChoiceRow(
+                                title: model.conciseDisplayName, detail: detail(for: model),
+                                selected: selectedModelID == model.id, focused: listFocused && focusedID == model.id
+                            ) { select(model) }
+                            .id(model.id)
+                            .focusable(false)
+                            .help(model.id.isEmpty ? model.displayName : model.id)
                         }
-                    }.padding(8)
+                    }.padding(.horizontal, 8).padding(.vertical, 4)
                 }
-                .id(provider)
+                .scrollBounceBehavior(.basedOnSize)
+                .focusable()
+                .focusEffectDisabled()
+                .focused($listFocused)
+                .onChange(of: models.map(\.id), initial: true) { _, ids in
+                    guard let first = ids.first else { return }
+                    let target = !searching && ids.contains(selectedModelID) ? selectedModelID : first
+                    focusedID = target
+                    reader.scrollTo(target)
+                    if !editing { listFocused = true }
+                }
+                .onKeyPress(.return) {
+                    guard let current = models.first(where: { $0.id == focusedID }) else { return .ignored }
+                    select(current)
+                    return .handled
+                }
+                .onChange(of: focusedID) { if let focusedID { reader.scrollTo(focusedID) } }
+                .onMoveCommand { direction in
+                    guard direction == .up || direction == .down,
+                          let index = models.firstIndex(where: { $0.id == focusedID }) else { return }
+                    let next = index + (direction == .up ? -1 : 1)
+                    if next < 0 && showsSearch { editing = true }
+                    else if models.indices.contains(next) { focusedID = models[next].id }
+                }
             }
         }
     }
 
     private func select(_ model: QuickModelOption) {
-        // 닫을지 말지는 "방금 고른 모델"로 판단해야 한다. selectedModelID에 쓴 값은
-        // 아직 반영되기 전이라, 직전 모델(예: 깊이가 없는 "기본")을 기준으로 삼으면
-        // 깊이가 있는 모델을 골라도 패널이 곧바로 닫혀 깊이를 고를 기회가 사라진다.
-        let offersEffort = selectedEffort != nil && !model.isAuto && !model.supportedEfforts.isEmpty
+        let same = selectedModelID == model.id
         selectedModelID = model.id
-        guard dismissOnSelect, !offersEffort else { return }
-        DispatchQueue.main.async { isPresented = false }
+        if searching { query = "" }
+        if dismissOnSelect && (same || selectedEffort == nil || model.isAuto || model.supportedEfforts.isEmpty) {
+            isPresented = false
+        }
     }
 
-    private var currentModel: QuickModelOption? { models.first { $0.id == selectedModelID } }
-
-    private var effortChoices: [QuickEffort] {
-        guard selectedEffort != nil, let model = currentModel, !model.isAuto else { return [] }
-        return model.supportedEfforts
+    private func effortBar(_ binding: Binding<QuickEffort>) -> some View {
+        HStack(spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    Text("생각 깊이").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                    effortButtons(binding)
+                }.fixedSize()
+                effortButtons(binding).fixedSize()
+                Picker("생각 깊이", selection: binding) {
+                    ForEach(effortChoices) { effort in Text(effort.displayName).tag(effort) }
+                }.controlSize(.regular)
+            }
+            Spacer(minLength: 0)
+            if dismissOnSelect {
+                Button("완료") { isPresented = false }
+                    .font(.system(size: 12, weight: .semibold))
+                    .buttonStyle(.borderedProminent).controlSize(.regular)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(.primary.opacity(0.035))
+        .layoutPriority(1)
     }
 
-    @ViewBuilder
-    private var effortSection: some View {
-        if let binding = selectedEffort, let model = currentModel {
-            Rectangle().fill(FineTheme.divider).frame(height: 1)
-            HStack(spacing: 6) {
-                Text("생각 깊이")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                if effortChoices.isEmpty {
-                    Text(model.isAuto ? "질문에 맞춰 자동으로" : "하네스 기본값")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                } else {
-                    ForEach(effortChoices) { effort in
-                        Button { binding.wrappedValue = effort } label: {
-                            Text(effort.displayName)
-                                .font(.system(size: 11, weight: binding.wrappedValue == effort ? .semibold : .medium))
-                                .foregroundStyle(binding.wrappedValue == effort ? .primary : .secondary)
-                                .padding(.horizontal, 11)
-                                .frame(height: 26)
-                                .background {
-                                    if binding.wrappedValue == effort {
-                                        Capsule().fill(FineTheme.controlFill)
-                                            .matchedGeometryEffect(id: "effort", in: selection)
-                                    }
-                                }
-                                .contentShape(Capsule())
+    private func effortButtons(_ binding: Binding<QuickEffort>) -> some View {
+        HStack(spacing: 2) {
+            ForEach(effortChoices) { effort in
+                let active = binding.wrappedValue == effort
+                Button { binding.wrappedValue = effort } label: {
+                    Text(effort.displayName)
+                        .font(.system(size: 12, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? .primary : .secondary)
+                        .padding(.horizontal, 9).frame(height: 26)
+                        .background {
+                            if active {
+                                Capsule().fill(FineTheme.pickerSelection)
+                                    .matchedGeometryEffect(id: "effort", in: selection)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(binding.wrappedValue == effort ? .isSelected : [])
-                    }
-                    Button("완료") { isPresented = false }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.leading, 6)
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
-            .padding(.horizontal, 16)
-            .frame(height: 44)
-            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 1),
-                       value: binding.wrappedValue)
         }
-    }
-}
-
-private struct ModelChoiceRow: View {
-    let model: QuickModelOption
-    let selected: Bool
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.conciseDisplayName)
-                        .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(.primary).lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if model.isDefault {
-                        Text("터미널의 기본 설정 사용").font(.system(size: 10)).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(selected ? 0.7 : 0))
-                    .frame(width: 12)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 9)
-            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-            .background((selected ? FineTheme.controlFill : hovering ? FineTheme.hoverFill : .clear),
-                        in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help(model.id.isEmpty ? model.displayName : model.id)
-        .accessibilityLabel(model.conciseDisplayName)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .padding(3).background(.primary.opacity(0.065), in: Capsule())
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 1), value: binding.wrappedValue)
+        .accessibilityElement(children: .contain).accessibilityLabel("생각 깊이")
     }
 }

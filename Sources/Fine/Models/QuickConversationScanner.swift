@@ -13,8 +13,8 @@ struct QuickConversation: Identifiable, Equatable {
 
 /// Metadata-only, demand-paged recent conversations shared by all windows.
 final class QuickConversationScanner: ObservableObject {
-    static let shared = QuickConversationScanner(indexCacheURL:
-        FinePaths.home.appendingPathComponent(".fine/cache/transcript-titles-v1.plist"))
+    static let titleCacheURL = FinePaths.home.appendingPathComponent(".fine/cache/transcript-titles-v1.plist")
+    static let shared = QuickConversationScanner(indexCacheURL: titleCacheURL)
     static let refreshInterval: TimeInterval = 5
     static let pageSize = 30
 
@@ -67,6 +67,7 @@ final class QuickConversationScanner: ObservableObject {
             if windowsShowingRecents.count == 1 { rescan() }
         } else {
             windowsShowingRecents.remove(window)
+            stopIfIdle()
         }
     }
 
@@ -77,7 +78,14 @@ final class QuickConversationScanner: ObservableObject {
         refresh(recents: !windowsShowingRecents.isEmpty)
     }
 
-    func untrack(owner: UUID) { trackedSessions.removeValue(forKey: owner) }
+    func untrack(owner: UUID) {
+        trackedSessions.removeValue(forKey: owner)
+        stopIfIdle()
+    }
+
+    private func stopIfIdle() {
+        if windowsShowingRecents.isEmpty && trackedSessions.isEmpty { stop() }
+    }
 
     func loadNextPage() {
         guard hasMore, !isLoading else { return }
@@ -155,7 +163,9 @@ final class QuickConversationScanner: ObservableObject {
 
     static func merged(_ first: [QuickConversation], _ second: [QuickConversation],
                        hidden: Set<String> = HiddenConversations.load()) -> [QuickConversation] {
-        let unique = Dictionary((first + second).filter { !hidden.contains($0.id) }.map { ($0.listID, $0) }, uniquingKeysWith: {
+        let excluded = ConversationKeys(hidden)
+        let visible = (first + second).filter { !excluded.contains($0.id, in: $0.harness) }
+        let unique = Dictionary(visible.map { ($0.listID, $0) }, uniquingKeysWith: {
             $0.modifiedAt >= $1.modifiedAt ? $0 : $1
         })
         return unique.values.sorted {
@@ -165,15 +175,18 @@ final class QuickConversationScanner: ObservableObject {
 
     static func scanClaude(
         directory: URL, limit: Int, tracked: Set<String>, index: inout TranscriptTitleIndex,
-        hidden: Set<String> = HiddenConversations.load()
+        hidden: Set<String> = HiddenConversations.load(), matchingID: String? = nil
     ) -> (rows: [QuickConversation], titles: [String: String], hasMore: Bool) {
+        let excluded = ConversationKeys(hidden)
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
         )) ?? []
         let descriptors = files.compactMap { file -> (String, Date)? in
             let id = file.deletingPathExtension().lastPathComponent
+            if let matchingID, id.lowercased() != matchingID { return nil }
             // 숨긴 대화는 페이지 수에 넣지 않는다. 열린 탭의 제목(aiTitle)은 tracked로 따로 읽으므로 그대로다.
-            guard file.pathExtension == "jsonl", UUID(uuidString: id) != nil, !hidden.contains(id) || tracked.contains(id),
+            guard file.pathExtension == "jsonl", UUID(uuidString: id) != nil,
+                  !excluded.contains(id, in: .claude) || tracked.contains(id),
                   let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return nil }
             return (id, modified)
         }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
@@ -184,20 +197,67 @@ final class QuickConversationScanner: ObservableObject {
         var hasMore = false
         for (id, modified) in descriptors {
             let neededForPage = rows.count < limit
-            if !neededForPage { hasMore = true }
+            if !neededForPage {
+                hasMore = true
+                if tracked.isEmpty { break }
+            }
             guard neededForPage || tracked.contains(id) else { continue }
             let url = directory.appendingPathComponent(id + ".jsonl")
             retained.insert(url.path)
             guard let metadata = index.metadata(for: url) else { continue }
             if let title = metadata.aiTitle { titles[id] = title }
-            guard neededForPage, !hidden.contains(id), let title = metadata.title else { continue }
+            guard neededForPage, !excluded.contains(id, in: .claude), let title = metadata.title else { continue }
             let normalized = title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
                 .split(whereSeparator: \.isWhitespace).joined(separator: " ")
             guard seenTitles.insert(normalized).inserted else { continue }
             rows.append(QuickConversation(id: id, title: title, aiTitle: metadata.aiTitle,
                                           modifiedAt: metadata.lastActivity ?? modified, transcriptURL: url))
         }
-        index.retain(paths: retained)
+        if matchingID == nil { index.retain(paths: retained) }
         return (rows, titles, hasMore)
+    }
+}
+
+/// The window scanner evicts off-page titles. Give CLI pages their own serial index,
+/// seeded from the window's atomic checkpoint. The window remains the only writer.
+final class ControlConversationList {
+    static let shared = ControlConversationList()
+    private let queue = DispatchQueue(label: "Fine.ControlConversationList", qos: .utility, autoreleaseFrequency: .workItem)
+    private let directory: URL
+    private let workingDirectory: String
+    private let store: () -> HarnessSessionStore
+    private let cacheURL: URL?
+    private lazy var index = TranscriptTitleIndex(cacheURL: cacheURL)
+
+    init(directory: URL = QuickConversationScanner.defaultTranscriptsDirectory(),
+         workingDirectory: String = QuickSessionPolicy.workingDirectory,
+         cacheURL: URL? = QuickConversationScanner.titleCacheURL,
+         store: @escaping () -> HarnessSessionStore = { .local }) {
+        self.directory = directory
+        self.workingDirectory = workingDirectory
+        self.cacheURL = cacheURL
+        self.store = store
+    }
+
+    func load(harness: QuickHarness?, limit: Int, completion: @escaping ([QuickConversation]) -> Void) {
+        guard limit > 0 else { completion([]); return }
+        let needsClaude = harness == nil || harness == .claude
+        // A single-harness SQL query need not wait for a large, cold Claude page.
+        let worker = needsClaude ? queue : DispatchQueue.global(qos: .utility)
+        worker.async { [self] in
+            let claude = needsClaude ? QuickConversationScanner.scanClaude(
+                directory: directory, limit: limit, tracked: [], index: &index
+            ).rows : []
+            if needsClaude {
+                // A single deep export must not keep the entire history or
+                // hundreds of partial JSONL lines alive in the app.
+                index.retain(paths: Set(claude.prefix(200).compactMap { $0.transcriptURL?.path }))
+            }
+            let others = harness == .claude ? [] : store().recentConversations(
+                workingDirectory: workingDirectory, harness: harness
+            )
+            let rows = QuickConversationScanner.merged(claude, others)
+            completion(Array(rows.prefix(limit)))
+        }
     }
 }

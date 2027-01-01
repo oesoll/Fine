@@ -2,15 +2,16 @@ import SwiftUI
 
 struct QuickHomeView: View {
     @EnvironmentObject private var appState: AppState
-    @StateObject private var modelCatalog = QuickModelCatalog()
-    @State private var prompt = ""
+    @StateObject private var modelCatalog: QuickModelCatalog
+    private var prompt: String { isFinding ? appState.homeDrafts.query : appState.homeDrafts.message }
     @State private var harness: QuickHarness
     @State private var accounts: [FreehandAccount] = []
     @State private var account: String?
     @State private var selectedModelID: String
     @State private var selectedEffort: QuickEffort
     @State private var proxyEnabled: Bool
-    @State private var isModelPickerPresented = false
+    private enum Picker { case model, account }
+    @State private var picker: Picker?
     /// 돋보기 모드: 입력을 새 대화가 아니라 "찾을 대화의 설명"으로 받는다.
     @State private var isFinding = false
     @State private var findStatus = QuickFindStatus.idle
@@ -18,10 +19,10 @@ struct QuickHomeView: View {
     @State private var composerFlash = 0
     @ObservedObject private var recents = QuickConversationScanner.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.homeInBackground) private var behindTerminal
 
     /// - Parameter finding: 돋보기 모드로 시작한다.
-    init(finding: Bool = false) {
+    init(finding: Bool = false, catalog: QuickModelCatalog? = nil) {
+        _modelCatalog = StateObject(wrappedValue: catalog ?? QuickModelCatalog())
         _isFinding = State(initialValue: finding)
         let saved = QuickComposerPreferences.load()
         _harness = State(initialValue: saved.harness)
@@ -32,12 +33,13 @@ struct QuickHomeView: View {
     }
 
     var body: some View {
+        @Bindable var drafts = appState.homeDrafts
         QuickHomePresentation(openTabs: appState.sessions.map(\.name),
-                              shortcutsEnabled: !isModelPickerPresented,
+                              isComposerPickerPresented: picker != nil,
                               isBackgroundPickerPresented: $appState.isBackgroundPickerPresented) {
             VStack(spacing: 14) {
                 QuickHomeComposer(
-                    prompt: $prompt,
+                    prompt: isFinding ? $drafts.query : $drafts.message,
                     placeholder: isFinding ? "찾을 대화를 설명하세요 — 예: zeb 브라우저 만든 세션" : "무엇이든 물어보세요",
                     accessibilityName: isFinding ? "찾을 대화 설명" : "새 대화 메시지",
                     flash: composerFlash,
@@ -49,27 +51,49 @@ struct QuickHomeView: View {
                 belowComposer
             }
         }
-        .fineOverlay(isPresented: $isModelPickerPresented) {
+        .fineOverlay(isPresented: presenting(.model)) {
             QuickModelPickerView(
                 models: modelCatalog.models,
                 selectedModelID: $selectedModelID,
-                isPresented: $isModelPickerPresented,
+                isPresented: presenting(.model),
                 onRefresh: { modelCatalog.refresh(harness: harness) },
                 selectedEffort: $selectedEffort,
-                isLoading: modelCatalog.isLoading
+                isLoading: modelCatalog.isLoading, harness: harness
             )
         }
-        .task(id: behindTerminal ? nil : harness) {
-            guard !behindTerminal else { return }
-            if harness == .freehand { accounts = FreehandAccount.available() }
-            modelCatalog.refresh(harness: harness)
+        .fineOverlay(isPresented: presenting(.account)) {
+            QuickAccountPickerView(
+                options: accountOptions,
+                onRefresh: { accounts = FreehandAccount.available(for: harness) },
+                onClose: { picker = nil }
+            ) { id in
+                account = id
+                picker = nil
+            }
+        }
+        .task(id: harness) {
+            if modelCatalog.needsRefresh(for: harness) {
+                modelCatalog.refresh(harness: harness)
+            } else if !modelCatalog.isLoading {
+                reconcileSelection(with: modelCatalog.models)
+            }
+            if harness.supportsAccount {
+                let target = harness
+                let loaded = await Task.detached(priority: .utility) {
+                    FreehandAccount.available(for: target)
+                }.value
+                guard !Task.isCancelled, target == harness else { return }
+                accounts = loaded
+            }
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(180))
+                try? await Task.sleep(for: QuickModelCatalog.refreshInterval)
                 guard !Task.isCancelled else { return }
                 if AppResourcePolicy.hasVisibleWindows { modelCatalog.refresh(harness: harness) }
             }
         }
         .onChange(of: harness) {
+            account = QuickComposerPreferences.account(for: harness)
+            accounts = []
             selectedModelID = QuickModelOption.defaultID
             proxyEnabled = false
             persistSelection()
@@ -97,30 +121,38 @@ struct QuickHomeView: View {
         .onChange(of: account) { persistSelection() }
         .onChange(of: selectedEffort) { persistSelection() }
         .onChange(of: proxyEnabled) { persistSelection() }
-        .onChange(of: modelCatalog.models) { _, models in
-            guard modelCatalog.harness == harness else { return }
-            let resolved = QuickComposerPreferences.resolved(
-                currentConfiguration,
-                availableModels: models
-            )
-            selectedModelID = resolved.modelID
-            selectedEffort = resolved.effort
-            proxyEnabled = resolved.proxyEnabled
-            QuickComposerPreferences.save(resolved)
+        .onChange(of: modelCatalog.isLoading ? nil : modelCatalog.models) { _, models in
+            guard let models, modelCatalog.harness == harness else { return }
+            reconcileSelection(with: models)
         }
+    }
+
+    private func reconcileSelection(with models: [QuickModelOption]) {
+        let resolved = QuickComposerPreferences.resolved(currentConfiguration, availableModels: models)
+        guard resolved != currentConfiguration else { return }
+        selectedModelID = resolved.modelID
+        selectedEffort = resolved.effort
+        proxyEnabled = resolved.proxyEnabled
+        QuickComposerPreferences.save(resolved)
     }
 
     private var composerControls: some View {
         QuickHomeControls {
-            if isFinding { findModePill } else { harnessPicker }
+            if isFinding {
+                findModePill
+            } else {
+                HStack(spacing: 6) {
+                    harnessPicker.layoutPriority(1)
+                    accountPicker
+                }
+            }
         } options: {
             // 찾기는 Haiku로 정해져 있다. 모델을 고를 이유가 없다.
-            if !isFinding { modelOptions }
+            if !isFinding { modelPicker }
         } send: {
             HStack(spacing: 10) {
                 if !isFinding { findToggle }
-                FineKeyHint(items: [("↩", isFinding ? "찾기" : "보내기"), ("⌥↩", "줄바꿈")])
-                    .layoutPriority(-1)
+                ComposerKeyHint(finding: isFinding)
                 sendButton
             }
         }
@@ -231,26 +263,29 @@ struct QuickHomeView: View {
     private func find(_ query: String) {
         guard !findStatus.isBusy else { return }
         // 경과 초는 찾기를 시작한 때부터 끝까지 한 줄로 센다. 단계가 바뀐다고 0으로 돌아가지 않는다.
+        let request = appState.homeDrafts.beginSearch()
         let started = Date()
         animateFind { findStatus = .gathering(query: query, since: started) }
         SessionFinder.find(query, from: appState, open: false, asking: { count in
+            guard appState.homeDrafts.pendingSearch == request else { return }
             findStatus = .asking(query: query, count: count, since: started)
         }) { outcome in
+            guard appState.homeDrafts.pendingSearch == request else { return }
             switch outcome {
             case .found(let candidate, _):
                 animateFind { findStatus = .found(title: candidate.conversation.title, wasOpen: candidate.isOpen) }
-                // 찾은 것을 한 박자 보여 주고, 막대를 거둔 뒤에 연다. 탭이 열리면 이 화면은 내려가므로
-                // 먼저 열어 버리면 막대가 접히지 못하고 화면째 사라진다.
-                let beat = reduceMotion ? 0 : 0.75
-                DispatchQueue.main.asyncAfter(deadline: .now() + beat) {
-                    animateFind { findStatus = .idle }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0 : 0.3)) {
-                        SessionFinder.open(candidate.conversation, from: appState)
-                    }
+                // Never steal focus back after navigation, even after a quick round trip to the same home.
+                DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0 : 0.22)) {
+                    guard appState.homeDrafts.pendingSearch == request else { return }
+                    appState.homeDrafts.cancelSearch()
+                    findStatus = .idle
+                    SessionFinder.open(candidate.conversation, from: appState)
                 }
             case .notFound(let reason):
+                appState.homeDrafts.cancelSearch()
                 animateFind { findStatus = .notFound(query: query, reason: reason) }
             case .failed(let message):
+                appState.homeDrafts.cancelSearch()
                 animateFind { findStatus = .failed(query: query, message: message) }
             }
         }
@@ -264,48 +299,24 @@ struct QuickHomeView: View {
         return "\(name) · \(selectedEffort.displayName)"
     }
 
-    private var accountTitle: String {
-        guard let account else { return "기본 로그인" }
-        return accounts.first { $0.id == account }?.label.components(separatedBy: " · ").first ?? "계정 다시 선택"
+    private func presenting(_ target: Picker) -> Binding<Bool> {
+        Binding(get: { picker == target }, set: { shown in
+            if shown { picker = target }
+            else if picker == target { picker = nil }
+        })
     }
 
-    private func showAccounts() {
-        accounts = FreehandAccount.available()
-        let menu = NSMenu()
-        let options: [(String?, String)] = [(nil, "Freehand 기본 로그인")] + accounts.map { ($0.id, $0.title) }
-        for (id, name) in options {
-            let item = NSMenuItem(title: name, action: #selector(AccountMenuTarget.pick(_:)), keyEquivalent: "")
-            item.state = id == account ? .on : .off
-            item.representedObject = id
-            item.target = AccountMenuTarget.shared
-            menu.addItem(item)
-            if id == nil { menu.addItem(.separator()) }
-        }
-        if let view = NSApp.keyWindow?.contentView, let event = NSApp.currentEvent {
-            AccountMenuTarget.shared.onPick = { account = $0 }
-            defer { AccountMenuTarget.shared.onPick = nil }
-            NSMenu.popUpContextMenu(menu, with: event, for: view)
-        }
+    private var accountOptions: QuickAccountOptions {
+        QuickAccountOptions(context: .newChat(harness), accounts: accounts, selectedID: account)
     }
 
-    private final class AccountMenuTarget: NSObject {
-        static let shared = AccountMenuTarget()
-        var onPick: ((String?) -> Void)?
-        @objc func pick(_ sender: NSMenuItem) { onPick?(sender.representedObject as? String) }
-    }
-
-    private var modelOptions: some View {
-        HStack(spacing: 6) {
-            if harness == .freehand && (!accounts.isEmpty || account != nil) {
-                Button { showAccounts() } label: {
-                    FineControlPill(title: accountTitle) { Image(systemName: "person.crop.circle") }
-                }
-                .buttonStyle(.finePress)
-                .help("새 대화의 Codex 계정 · 기존 대화는 원래 계정으로 이어집니다")
-                .accessibilityLabel("Freehand 계정")
-                .accessibilityValue(accountTitle)
+    @ViewBuilder private var accountPicker: some View {
+        if harness.supportsAccount && (!accounts.isEmpty || account != nil) {
+            QuickAccountButton(options: accountOptions) {
+                accounts = FreehandAccount.available(for: harness)
+                picker = .account
             }
-            modelPicker
+            .frame(maxWidth: 170, alignment: .leading)
         }
     }
 
@@ -326,20 +337,25 @@ struct QuickHomeView: View {
     }
 
     private func submit() {
+        guard picker == nil, appState.selectedSession == nil, !appState.isBackgroundPickerPresented else { return }
         let initialPrompt = trimmedPrompt
         guard !initialPrompt.isEmpty else { return }
         if isFinding {
             // 찾기는 한 번 묻고 끝나는 일이다. 모드와 입력은 바로 돌려놓고, 진행은 아래 막대가 맡는다.
-            prompt = ""
+            appState.homeDrafts.query = ""
             animateFind { isFinding = false }
             find(initialPrompt)
             return
         }
-        if harness == .freehand, let account, !FreehandAccount.available().contains(where: { $0.id == account }) {
-            showAccounts()
-            return
+        if harness.supportsAccount, let account {
+            let available = FreehandAccount.available(for: harness)
+            guard available.contains(where: { $0.id == account }) else {
+                accounts = available
+                picker = .account
+                return
+            }
         }
-        prompt = ""
+        appState.homeDrafts.message = ""
         let configuration = currentConfiguration
         guard configuration.isAutoModel else {
             appState.addSession(initialPrompt: initialPrompt, configuration: configuration)
@@ -352,7 +368,8 @@ struct QuickHomeView: View {
             let resolved = await QuickAutoRouter.resolve(
                 prompt: initialPrompt, available: models, fallback: configuration
             )
-            appState.addSession(initialPrompt: initialPrompt, configuration: resolved)
+            appState.addSession(initialPrompt: initialPrompt, configuration: resolved,
+                                select: appState.selectedSession == nil)
         }
     }
 
@@ -368,7 +385,7 @@ struct QuickHomeView: View {
 
     private var modelPicker: some View {
         Button {
-            isModelPickerPresented.toggle()
+            picker = .model
         } label: {
             FineControlPill(title: modelPickerTitle) {
                 Image(systemName: selectedModel.isAuto ? "wand.and.stars" : "sparkle")
@@ -376,8 +393,8 @@ struct QuickHomeView: View {
             }
         }
         .buttonStyle(.finePress)
-        .fixedSize()
-        .help(modelPickerHelp)
+        .fixedSize(horizontal: false, vertical: true)
+        .help("\(modelPickerTitle) · \(modelPickerHelp)")
     }
 
     private var modelPickerHelp: String {
@@ -420,8 +437,8 @@ struct QuickHomeView: View {
     private var sessionModeDescription: String {
         if modelCatalog.isLoading { return "모델 목록 확인 중" }
         switch harness {
-        case .codex:
-            return "Codex로 시작합니다"
+        case .codex, .freehand:
+            return "\(harness.title) · \(accountOptions.title)"
         case .opencode:
             return selectedModel.isDefault
                 ? "OpenCode 기본 모델로 시작합니다"
@@ -430,7 +447,6 @@ struct QuickHomeView: View {
             return selectedModel.isDefault
                 ? "omp 설정의 역할 모델 그대로 시작합니다"
                 : "default 역할만 바꿔 시작합니다 · smol·slow·plan은 그대로"
-        case .freehand: return "Freehand · \(accountTitle)"
         case .agy:
             return selectedModel.isDefault
                 ? "Antigravity 기본 모델로 시작합니다"
@@ -443,6 +459,18 @@ struct QuickHomeView: View {
                 return "대화 중에도 다른 제공사의 모델로 전환할 수 있습니다"
             }
             return "Claude로 시작합니다"
+        }
+    }
+}
+
+private struct ComposerKeyHint: View {
+    let finding: Bool
+    @Environment(\.homeArtwork) private var artwork
+
+    var body: some View {
+        if artwork.size.width >= 620 {
+            FineKeyHint(items: [("↩", finding ? "찾기" : "보내기"), ("⌥↩", "줄바꿈")])
+                .fixedSize()
         }
     }
 }

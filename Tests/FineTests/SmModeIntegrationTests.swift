@@ -5,7 +5,7 @@ import XCTest
 
 /// sm 모드를 실제 sm-session으로 끝까지: 띄우기 → 앱 종료(세션은 산다) → 다시 붙기(같은 holder) → 탭 닫기(끝남),
 /// 그리고 sm에서 옮겨 온 세션 붙기 · sm으로 옮기기. 진짜 Claude 세션을 Fine의 기본 작업 폴더에 띄우므로 켤 때만 돈다:
-/// `CLAUDE_CODE_NO_FLICKER=0 FINE_SM_INTEGRATION=1 FINE_SM_SESSION=~/.smux/bin/sm-session FINE_SM_CLI=<reveal을 적는 가짜> swift test --filter SmMode`
+/// `CLAUDE_CODE_NO_FLICKER=0 FINE_SM_INTEGRATION=1 FINE_SM_SESSION=~/.smux/bin/sm-session FINE_SM_CLI=<reveal에 name·host·workspace·tab·pane JSON을 반환하는 가짜> swift test --filter SmMode`
 ///
 /// `CLAUDE_CODE_NO_FLICKER=0`이 꼭 있어야 한다: Claude Code는 fullscreen으로 뜬 세션이 건강해지기(약 10초) 전에
 /// 죽으면 실패로 세고, 두 번이면 그 기계 전체의 fullscreen을 끈다(~/.claude.json `fullscreenAutoDisabled`).
@@ -74,17 +74,19 @@ final class SmModeIntegrationTests: XCTestCase {
         XCTAssertTrue(wait(25) { (self.row(name)?["status"] as? String) != "running" }, "closing the tab left the agent running")
     }
 
-    /// 이 세션을 보는 attach 프로세스 수(attach 하나가 login 래퍼와 본체 둘로 보인다 — 있고 없음만 본다).
+    /// DIRECT에는 attach 프로세스가 없다. 전송 방식과 관계없이 holder가 보는 화면 수를 센다.
     private func attachClients(_ name: String) -> Int {
+        guard let socket = row(name)?["hold"] as? String, let cli = SmSessionBridge.executable else { return -1 }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        process.arguments = ["-f", "sm-session attach \(name) "]
+        process.executableURL = URL(fileURLWithPath: cli).deletingLastPathComponent().appendingPathComponent("peer-hold")
+        process.arguments = ["status", "--sock", socket]
         let pipe = Pipe()
         process.standardOutput = pipe
-        try? process.run()
+        do { try process.run() } catch { return -1 }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        return String(decoding: data, as: UTF8.self).split(separator: "\n").count
+        let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return status?["viewers"] as? Int ?? -1
     }
 
     /// 보이는 탭만 붙는다: 가리면 attach가 내려가고 화면은 남는다. 다시 보이면 덮인 채 붙었다가 걷힌다.
@@ -171,9 +173,13 @@ final class SmModeIntegrationTests: XCTestCase {
         XCTAssertTrue(wait(30) { !(tab.terminalView?.readScreen(lines: 40) ?? "").isEmpty }, "attach showed nothing")
 
         // sm으로 옮기기: 탭만 떨어지고 세션은 산다. reveal이 불린다(가짜 sm CLI가 적어 둔다).
+        var confirmed = false
+        SmSessionBridge.reveal(name) { failure in
+            XCTAssertNil(failure)
+            confirmed = failure == nil
+        }
+        guard wait(5, { confirmed }) else { return XCTFail("no panel receipt") }
         XCTAssertEqual(tab.detachForHandoff(), name)
-        SmSessionBridge.reveal(name)
-        RunLoop.main.run(until: Date().addingTimeInterval(2))
         XCTAssertEqual(row(name)?["status"] as? String, "running", "handing off ended the agent")
         if let log = ProcessInfo.processInfo.environment["FINE_SM_CLI_LOG"] {
             XCTAssertTrue(wait(5) { ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "").contains("reveal \(name)") },

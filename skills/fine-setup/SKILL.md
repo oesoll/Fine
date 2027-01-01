@@ -1,6 +1,7 @@
 ---
 name: fine-setup
 description: Fine(맥 GUI)을 설치·점검·설정할 때 사용한다. 설정창이 없으므로 `fine` CLI로 상태를 읽고 빠진 것을 채운다. 하네스 추가, 모델·외형·배경 설정, 재시작, 문제 진단.
+disable-model-invocation: true
 ---
 
 # Fine 설정

@@ -64,11 +64,6 @@ extension EnvironmentValues {
         get { self[SidebarFloatingKey.self] }
         set { self[SidebarFloatingKey.self] = newValue }
     }
-    /// 대화 탭이 위에 떠 있어 홈은 장면만 보여 주는 중인가. 내용은 숨기고 장면 전체를 흐린다.
-    var homeInBackground: Bool {
-        get { self[HomeInBackgroundKey.self] }
-        set { self[HomeInBackgroundKey.self] = newValue }
-    }
     /// 홈의 배경 장면을 왼쪽으로 얼마나 번지게 할지 — 창이 사이드바 폭을 넘긴다.
     var homeArtworkBleed: CGFloat {
         get { self[HomeArtworkBleedKey.self] }
@@ -88,9 +83,6 @@ private struct SidebarFloatingKey: EnvironmentKey {
 enum SidebarCollapse {
     static let storageKey = "sidebarCollapsed"
     static let toggle = Notification.Name("FineSidebarToggle")
-}
-private struct HomeInBackgroundKey: EnvironmentKey {
-    static let defaultValue = false
 }
 private struct HomeArtworkBleedKey: EnvironmentKey {
     static let defaultValue: CGFloat = 0

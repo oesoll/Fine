@@ -1,7 +1,26 @@
 import Combine
 import Foundation
+import Observation
+
+/// Window-local, memory only. Navigation can destroy the home view, never the user's drafts.
+@Observable final class HomeDrafts {
+    var message = ""
+    var query = ""
+    private(set) var pendingSearch: UUID?
+
+    func beginSearch() -> UUID {
+        let id = UUID()
+        pendingSearch = id
+        return id
+    }
+
+    func cancelSearch() { pendingSearch = nil }
+}
+
 
 final class AppState: ObservableObject {
+    let homeDrafts = HomeDrafts()
+    @MainActor lazy var homeCatalog = QuickModelCatalog()
     private let storage: WindowStateStorage
     private let configurationStorage: QuickSessionConfigurationStorage
     let windowStateID: UUID
@@ -10,11 +29,13 @@ final class AppState: ObservableObject {
     private(set) var restoredIsFullscreen = false
 
     @Published var isBackgroundPickerPresented = false
+    @Published private(set) var folders: [TabFolder] = []
     @Published var sessions: [TerminalSession] = []
     @Published var selectedSession: TerminalSession? {
         didSet {
             // 보이는 탭만 sm 세션에 붙는다(가려진 탭은 내려서 세션이 잠들 수 있게).
             if oldValue !== selectedSession {
+                homeDrafts.cancelSearch()
                 oldValue?.isVisible = false
                 selectedSession?.isVisible = true
             }
@@ -37,6 +58,7 @@ final class AppState: ObservableObject {
             restoredFrame = claimed.frame
             restoredIsZoomed = claimed.resolvedIsZoomed
             restoredIsFullscreen = claimed.resolvedIsFullscreen
+            folders = claimed.folders ?? []
             sessions = (claimed.sessions ?? []).map {
                 TerminalSession(snapshot: $0, configurationStorage: configurationStorage)
             }
@@ -183,8 +205,11 @@ final class AppState: ObservableObject {
             configuration: configuration,
             configurationStorage: configurationStorage
         )
+        replacement.switchFreehandAccount = configuration.harness == .freehand && configuration.account != session.configuration.account
+        replacement.inheritSidebarState(from: session)
+        for child in children(of: session.id) { child.parentID = replacement.id }
         bindPersistence(replacement)
-        // agy만: 옛 세션이 살아 있으면 peer가 같은 대화 재개를 거부한다. Claude·Codex는 기다리지 않는다
+        // agy·Freehand: 옛 세션이 살아 있으면 peer가 같은 대화 재개를 거부한다. Claude·Codex는 기다리지 않는다
         // (Claude의 sm stop은 9초 걸렸다, 12/09).
         replacement.replacesHeldSession = [.agy, .freehand].contains(session.configuration.harness) ? session.smSessionName : nil
         let wasSelected = selectedSession === session
@@ -197,6 +222,7 @@ final class AppState: ObservableObject {
                 replacement.focusTerminal()
             }
         }
+        persistWindowState()
         return true
     }
 
@@ -231,17 +257,28 @@ final class AppState: ObservableObject {
         return session
     }
 
-    /// 이 탭의 에이전트를 sm으로 옮긴다: 세션은 그대로 두고 탭만 떼어 낸 뒤, sm이 그 세션을 앞으로 띄운다.
-    /// 직접 띄운 탭(sm 모드가 아닐 때)은 옮길 것이 없어 false.
-    @discardableResult
-    func moveToSm(_ session: TerminalSession) -> Bool {
-        guard let name = session.detachForHandoff() else { return false }
-        sessions.removeAll { $0.id == session.id }
-        for child in sessions where child.parentID == session.id { child.parentID = nil }
-        if selectedSession?.id == session.id { selectedSession = sessions.first }
-        persistWindowState()
-        SmSessionBridge.reveal(name)
-        return true
+    private var handoffs: Set<UUID> = []
+
+    func moveToSm(_ session: TerminalSession, completion: @escaping (String?) -> Void) {
+        guard let name = session.smSessionName, sessions.contains(where: { $0 === session }) else {
+            completion("이 탭에 연결된 sm 세션이 없습니다"); return
+        }
+        guard handoffs.insert(session.id).inserted else { completion("이미 옮기는 중입니다"); return }
+        let id = session.id, fingerprint = session.controlFingerprint
+        SmSessionBridge.reveal(name) { [weak self, weak session] failure in
+            self?.handoffs.remove(id)
+            guard let self, let session else { completion("원래 탭이 닫혔습니다"); return }
+            if let failure { completion(failure); return }
+            guard self.sessions.contains(where: { $0 === session }), session.smSessionName == name,
+                  session.controlFingerprint == fingerprint, session.detachForHandoff() == name else {
+                completion("옮기는 동안 원래 탭이 바뀌었습니다"); return
+            }
+            self.sessions.removeAll { $0 === session }
+            for child in self.sessions where child.parentID == session.id { child.parentID = nil }
+            if self.selectedSession === session { self.selectedSession = self.sessions.first }
+            self.persistWindowState()
+            completion(nil)
+        }
     }
 
     func removeSession(_ session: TerminalSession) {
@@ -272,11 +309,72 @@ final class AppState: ObservableObject {
         let boundary = target + (edge == .after ? 1 : 0)
         let destination = boundary - (source < boundary ? 1 : 0)
         guard source != destination else { return false }
+        if sessions[source].parentID == nil, sessions[source].folderID != sessions[target].folderID {
+            sessions[source].folderID = sessions[target].folderID
+        }
         let session = sessions.remove(at: source)
         sessions.insert(session, at: destination)
         normalizeGroups()
         persistWindowState()
         return true
+    }
+
+    // MARK: - Sidebar folders (per window, independent of terminal lifetime)
+
+    @discardableResult
+    func createFolder(containing sessionID: UUID) -> UUID? {
+        guard sessions.contains(where: { $0.id == sessionID }) else { return nil }
+        let names = Set(folders.map(\.name))
+        var name = "새 폴더"
+        var suffix = 2
+        while names.contains(name) {
+            name = "새 폴더 \(suffix)"
+            suffix += 1
+        }
+        let folder = TabFolder(id: UUID(), name: name)
+        folders.append(folder)
+        moveToFolder(sessionID, folder.id)
+        return folder.id
+    }
+
+    func renameFolder(_ id: UUID, to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[index].name = name
+        persistWindowState()
+    }
+
+    func toggleFolder(_ id: UUID) {
+        guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[index].isCollapsed.toggle()
+        persistWindowState()
+    }
+
+    func dissolveFolder(_ id: UUID) {
+        folders.removeAll { $0.id == id }
+        normalizeGroups()
+        persistWindowState()
+    }
+
+    /// Moving the parent carries its children. Moving a child alone makes it independent.
+    @discardableResult
+    func moveToFolder(_ sessionID: UUID, _ folderID: UUID?) -> Bool {
+        guard let session = sessions.first(where: { $0.id == sessionID }), session.folderID != folderID,
+              folderID == nil || folders.contains(where: { $0.id == folderID }) else { return false }
+        session.parentID = nil
+        session.folderID = folderID
+        if let index = folders.firstIndex(where: { $0.id == folderID && $0.isCollapsed }) {
+            folders[index].isCollapsed = false
+        }
+        normalizeGroups()
+        persistWindowState()
+        return true
+    }
+
+    func setTabColor(_ color: TabColor?, for session: TerminalSession) {
+        guard sessions.contains(where: { $0 === session }) else { return }
+        session.tabColor = color
+        persistWindowState()
     }
 
     // MARK: - 묶음 (메인 탭 아래 하위 탭)
@@ -308,12 +406,21 @@ final class AppState: ObservableObject {
         for session in sessions where session.parentID != nil {
             if sessions.first(where: { $0.id == session.parentID })?.parentID != nil { session.parentID = nil }
         }
-        var ordered: [TerminalSession] = []
+        // Folder order, then loose tabs. Keep the same order for the sidebar, ⌘↑↓ and fine tabs.
+        let validFolders = Set(folders.map(\.id))
+        let childrenByParent = Dictionary(grouping: sessions.filter { $0.parentID != nil }, by: \.parentID)
+        var sections: [UUID?: [TerminalSession]] = [:]
         for root in sessions where root.parentID == nil {
-            ordered.append(root)
-            ordered.append(contentsOf: sessions.filter { $0.parentID == root.id })
+            if let id = root.folderID, !validFolders.contains(id) { root.folderID = nil }
+            sections[root.folderID, default: []].append(root)
+            for child in childrenByParent[root.id] ?? [] {
+                if child.folderID != root.folderID { child.folderID = root.folderID }
+                sections[root.folderID, default: []].append(child)
+            }
         }
-        if ordered.map(\.id) != sessions.map(\.id) { sessions = ordered }
+        let ordered = folders.flatMap { sections[$0.id] ?? [] } + (sections[nil] ?? [])
+        // A folder boundary or indent can change even if no tab changes index.
+        sessions = ordered
     }
 
     /// 사이드바 드롭. 가운데에 놓으면 그 행의 묶음으로, 가장자리에 놓으면 그 자리의 단으로 간다.
@@ -340,6 +447,7 @@ final class AppState: ObservableObject {
         if newParent != nil {
             for child in children(of: id) { child.parentID = newParent }
         }
+        dragged.folderID = target.folderID
         dragged.parentID = newParent
         if edge == .nest {
             // 묶음의 끝으로. 함께 옮겨 온 원래 하위 탭들은 그 뒤에 따라온다.
@@ -389,6 +497,10 @@ final class AppState: ObservableObject {
 
     func selectSession(_ session: TerminalSession) {
         isBackgroundPickerPresented = false
+        if let index = folders.firstIndex(where: { $0.id == session.folderID && $0.isCollapsed }) {
+            folders[index].isCollapsed = false
+            if selectedSession === session { persistWindowState() }
+        }
         guard selectedSession?.id != session.id else {
             session.focusTerminal()
             return
@@ -437,7 +549,8 @@ final class AppState: ObservableObject {
             isZoomed: restoredIsZoomed,
             isFullscreen: restoredIsFullscreen,
             sessions: sessions.map { $0.snapshot() },
-            selectedSessionID: selectedSession?.id
+            selectedSessionID: selectedSession?.id,
+            folders: folders.isEmpty ? nil : folders
         ))
     }
 

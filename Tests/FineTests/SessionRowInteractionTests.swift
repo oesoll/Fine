@@ -39,6 +39,28 @@ final class SessionRowInteractionTests: XCTestCase {
         XCTAssertEqual(selections, 5)
     }
 
+    func testClickDragAndRemovingRowCancelPendingFolderCreation() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 224, height: 37),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let rows = (0..<3).map { _ in DragProbe(frame: NSRect(x: 0, y: 0, width: 224, height: 37)) }
+        let point = NSPoint(x: 40, y: 18)
+        var holds = 0, selections = 0
+        for row in rows {
+            window.contentView?.addSubview(row)
+            row.item = OpenSessionDrag(windowID: UUID(), sessionID: UUID())
+            row.onHold = { holds += 1 }
+            row.onSelect = { selections += 1 }
+            row.mouseDown(with: event(.leftMouseDown, point, window: window))
+        }
+        rows[0].mouseUp(with: event(.leftMouseUp, point, window: window))
+        rows[1].mouseDragged(with: event(.leftMouseDragged, NSPoint(x: 52, y: 18), window: window))
+        rows[2].removeFromSuperview()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+        XCTAssertEqual(holds, 0)
+        XCTAssertEqual(selections, 1)
+        XCTAssertNotNil(rows[1].capturedDrag)
+    }
+
     func testNativeMouseDragCreatesPrivatePayloadWithoutSelectingAndRejectsOtherWindows() throws {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 224, height: 37),
                               styleMask: [.borderless], backing: .buffered, defer: false)

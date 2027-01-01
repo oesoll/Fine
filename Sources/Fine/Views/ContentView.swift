@@ -31,10 +31,12 @@ struct ContentView: View {
 
     private var workspace: some View {
         ZStack {
-            // 장면 위에 탭을 열어도 배경과 홈 입력 초안은 유지한다.
-            if appState.selectedSession == nil || artwork {
-                QuickHomeView()
-                    .environment(\.homeInBackground, appState.selectedSession != nil)
+            if appState.selectedSession == nil {
+                QuickHomeView(catalog: appState.homeCatalog).transition(.opacity)
+            } else if artwork {
+                // Keep only the still, never the hidden composer, its observers or an animated web view.
+                QuickHomeBackdrop(bleed: sidebarCollapsed || liquid ? 0 : sidebarWidth, blurAll: true)
+                    .padding(.leading, sidebarCollapsed || liquid ? 0 : -sidebarWidth)
                     .transition(.opacity)
             }
             if let session = appState.selectedSession {

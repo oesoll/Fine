@@ -4,12 +4,16 @@ import SQLite3
 struct HarnessSessionMetadata: Equatable {
     let id: String
     let title: String?
+    var freehandBinding: Freehand.Binding?
 }
 
 /// Read harness metadata and, for explicit transcript requests, conversation text.
 /// SQLite connections are short-lived and read-only, with a bounded busy wait.
 struct HarnessSessionStore {
     let codexDatabase: URL
+    var codexSessionsDirectory: URL {
+        codexDatabase.deletingLastPathComponent().appendingPathComponent("sessions", isDirectory: true)
+    }
     let openCodeDatabase: URL
     /// Antigravity CLI의 대화 요약 DB(제목·작업 폴더·시각). 본문은 대화마다 따로 있는 protobuf라 읽지 않는다.
     var agyDatabase: URL = FinePaths.home
@@ -39,9 +43,12 @@ struct HarnessSessionStore {
 
     func metadata(harness: QuickHarness, sessionID: String) -> HarnessSessionMetadata? {
         if harness == .freehand {
-            guard QuickSessionIdentifier.isValid(sessionID, for: harness),
-                  let row = Freehand.conversation(freehandSessions.appendingPathComponent(sessionID)) else { return nil }
-            return HarnessSessionMetadata(id: sessionID, title: row.aiTitle)
+            guard QuickSessionIdentifier.isValid(sessionID, for: harness) else { return nil }
+            let directory = freehandSessions.appendingPathComponent(sessionID)
+            let row = Freehand.conversation(directory)
+            let binding = Freehand.Binding.read(in: directory)
+            guard row != nil || binding != nil else { return nil }
+            return HarnessSessionMetadata(id: sessionID, title: row?.aiTitle, freehandBinding: binding)
         }
         guard harness != .claude else { return nil }
         if harness == .agy {
@@ -96,8 +103,32 @@ struct HarnessSessionStore {
         return rows[0]["id"]
     }
 
-    func recentConversations(workingDirectory: String, limit: Int = 200) -> [QuickConversation] {
-        let filter = "FROM threads WHERE cwd = ? AND archived = 0 AND source = 'cli' "
+    // Fine's sm/peer Codex sessions are recorded as vscode by the app server.
+    private static let codexConversationFilter =
+        "FROM threads WHERE cwd = ? AND archived = 0 AND source IN ('cli', 'vscode') "
+
+    func recentConversations(workingDirectory: String, limit: Int = 200, matchingID: String? = nil,
+                             hidden: Set<String> = HiddenConversations.load(), harness: QuickHarness? = nil) -> [QuickConversation] {
+        guard limit > 0 else { return [] }
+        let excluded = ConversationKeys(hidden)
+        func page(_ source: QuickHarness, database: URL, queries: [String],
+                  arguments: [String]) -> [QuickConversation] {
+            guard harness == nil || harness == source else { return [] }
+            // Try older schemas only after a failed query. A successful empty page is final.
+            // A lazy compactMap(...).first can open and run the winning query twice.
+            for query in queries {
+                if let rows = read(database, query: query, arguments: arguments, maximumRows: limit,
+                                   transform: { row -> QuickConversation? in
+                    guard let item = Self.conversation(row, harness: source),
+                          !excluded.contains(item.id, in: source) else { return nil }
+                    return item
+                }) { return rows }
+            }
+            return []
+        }
+        // Apply explicit IDs before pagination, retaining every workspace and visibility filter.
+        let ids = matchingID.map { [$0] } ?? []
+        let filter = Self.codexConversationFilter + (matchingID == nil ? "" : "AND id = ? COLLATE NOCASE ")
         // Stop the read-only cursor after enough *displayable* rows. Blank or
         // placeholder titles must not hide valid older conversations behind a page.
         // updated_at은 resume만 해도 그 시각으로 바뀐다 — Fine을 재시작하면 열린 대화가 전부
@@ -109,28 +140,33 @@ struct HarnessSessionStore {
             named + "updated_at AS updated " + filter + "ORDER BY updated_at DESC, id DESC",
             "SELECT id, title, updated_at AS updated " + filter + "ORDER BY updated_at DESC, id DESC",
         ]
-        let codex = queries.lazy.compactMap {
-            read(codexDatabase, query: $0, arguments: [workingDirectory], maximumRows: limit,
-                 accepting: { Self.conversation($0, harness: .codex) != nil })
-        }.first ?? []
-        let openCode = read(openCodeDatabase, query: """
+        let codex = page(.codex, database: codexDatabase, queries: queries, arguments: [workingDirectory] + ids)
+        let openCode = page(.opencode, database: openCodeDatabase, queries: ["""
             SELECT id, title, time_updated AS updated FROM session
             WHERE directory = ? AND parent_id IS NULL AND time_archived IS NULL
+            \(matchingID == nil ? "" : "AND id = ? COLLATE BINARY")
             ORDER BY time_updated DESC, id DESC
-            """, arguments: [workingDirectory], maximumRows: limit,
-                            accepting: { Self.conversation($0, harness: .opencode) != nil }) ?? []
-        let agy = read(agyDatabase, query: """
+            """], arguments: [workingDirectory] + ids)
+        let agy = page(.agy, database: agyDatabase, queries: ["""
             SELECT conversation_id AS id, title,
                    CAST(strftime('%s', last_modified_time) AS REAL) AS updated
             FROM conversation_summaries
             WHERE instr(workspace_uris, ?) > 0 AND parent_conversation_id = '' AND killed = 0
+            \(matchingID == nil ? "" : "AND conversation_id = ? COLLATE NOCASE")
             ORDER BY last_modified_time DESC
-            """, arguments: [Self.agyWorkspace(workingDirectory)], maximumRows: limit,
-                       accepting: { Self.conversation($0, harness: .agy) != nil }) ?? []
-        return codex.compactMap { Self.conversation($0, harness: .codex) }
-            + openCode.compactMap { Self.conversation($0, harness: .opencode) }
-            + agy.compactMap { Self.conversation($0, harness: .agy) }
-            + Freehand.recent(in: freehandSessions, cwd: workingDirectory, limit: limit)
+            """], arguments: [Self.agyWorkspace(workingDirectory)] + ids)
+        let journals: [QuickConversation]
+        if let harness, harness != .freehand {
+            journals = []
+        } else if let matchingID {
+            journals = QuickSessionIdentifier.isValid(matchingID, for: .freehand) && !excluded.contains(matchingID, in: .freehand)
+                ? [Freehand.conversation(freehandSessions.appendingPathComponent(matchingID),
+                                         cwd: workingDirectory)].compactMap { $0 } : []
+        } else {
+            journals = Array(Freehand.recent(in: freehandSessions, cwd: workingDirectory, limit: .max)
+                .lazy.filter { !excluded.contains($0.id, in: .freehand) }.prefix(limit))
+        }
+        return codex + openCode + agy + journals
     }
 
     /// 이 가운데 부모 대화가 있는 것(Orchestrator의 하위 에이전트).
@@ -171,7 +207,7 @@ struct HarnessSessionStore {
                 ORDER BY last_modified_time DESC LIMIT 1
                 """, arguments: [Self.agyWorkspace(workingDirectory)])
         } else if harness == .codex {
-            let base = "SELECT id FROM threads WHERE cwd = ? AND archived = 0 AND source = 'cli' "
+            let base = "SELECT id " + Self.codexConversationFilter
             rows = read(codexDatabase, query: base + "ORDER BY recency_at_ms DESC, id DESC LIMIT 1", arguments: [workingDirectory])
                 ?? read(codexDatabase, query: base + "ORDER BY updated_at DESC, id DESC LIMIT 1", arguments: [workingDirectory])
         } else {
@@ -184,10 +220,15 @@ struct HarnessSessionStore {
         return .resume(sessionId: id)
     }
 
-    /// 그 Codex 대화를 만든 ChatGPT 워크스페이스(threads.creator_account_id). 옛 DB와 옛 대화에는 없다.
-    func codexCreatorAccount(sessionID: String) -> String? {
-        read(codexDatabase, query: "SELECT creator_account_id AS account FROM threads WHERE id = ?",
-             arguments: [sessionID])?.first?["account"]
+    /// 사용자 열이 없던 구버전에서는 워크스페이스만 확인할 수 있다.
+    func codexCreator(sessionID: String) -> FineCodexAccount.Owner? {
+        let arguments = [sessionID.lowercased()]
+        let rows = read(codexDatabase, query: """
+            SELECT creator_account_id AS account, NULLIF(creator_user_id, '') AS user FROM threads WHERE id = ?
+            """, arguments: arguments) ?? read(codexDatabase,
+                query: "SELECT creator_account_id AS account FROM threads WHERE id = ?", arguments: arguments)
+        guard let row = rows?.first, let workspace = row["account"], !workspace.isEmpty else { return nil }
+        return .init(workspace: workspace, user: row["user"])
     }
 
     static func displayTitle(_ title: String?) -> String? {
@@ -230,8 +271,12 @@ struct HarnessSessionStore {
         return order.reversed().compactMap { messages[$0] }
     }
 
-    private func read(_ url: URL, query: String, arguments: [String], maximumRows: Int = .max,
-                      accepting: ([String: String]) -> Bool = { _ in true }) -> [[String: String]]? {
+    private func read(_ url: URL, query: String, arguments: [String]) -> [[String: String]]? {
+        read(url, query: query, arguments: arguments, maximumRows: .max, transform: { $0 })
+    }
+
+    private func read<Row>(_ url: URL, query: String, arguments: [String], maximumRows: Int,
+                           transform: ([String: String]) -> Row?) -> [Row]? {
         var database: OpaquePointer?
         guard sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
             if let database { sqlite3_close(database) }
@@ -248,7 +293,7 @@ struct HarnessSessionStore {
             }
             guard result == SQLITE_OK else { return nil }
         }
-        var rows: [[String: String]] = []
+        var rows: [Row] = []
         while true {
             switch sqlite3_step(statement) {
             case SQLITE_ROW:
@@ -259,7 +304,7 @@ struct HarnessSessionStore {
                         row[String(cString: name)] = String(cString: value)
                     }
                 }
-                if accepting(row) { rows.append(row) }
+                if let item = transform(row) { rows.append(item) }
                 if rows.count >= max(1, maximumRows) { return rows }
             case SQLITE_DONE: return rows
             default: return nil

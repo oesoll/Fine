@@ -95,6 +95,54 @@ final class QuickConversationScannerTests: XCTestCase {
         XCTAssertEqual(conversation.title, "공부 대화")
     }
 
+    func testControlPagesRefreshOnAppendAndNeverWriteTheWindowIndex() throws {
+        let file = try writeTranscript([#"{"type":"ai-title","aiTitle":"처음"}"#], modifiedAt: Date())
+        let cache = directory.appendingPathComponent("window.plist")
+        let reader = ControlConversationList(directory: directory, cacheURL: cache, store: {
+            XCTFail("A Claude-only page must not open the native stores")
+            return .local
+        })
+        for expected in ["처음", "변경"] {
+            let ready = expectation(description: "read the latest complete title")
+            reader.load(harness: .claude, limit: 30) { rows in
+                XCTAssertEqual(rows.map(\.title), [expected])
+                ready.fulfill()
+            }
+            wait(for: [ready], timeout: 5)
+            if expected == "처음" {
+                let handle = try FileHandle(forWritingTo: file)
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data(("\n" + #"{"type":"ai-title","aiTitle":"변경"}"# + "\n").utf8))
+                try handle.close()
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+    }
+
+    func testConcurrentControlListsKeepPerHarnessOrderAndLimits() throws {
+        let store = try makeNativeStore()
+        let id = UUID().uuidString.lowercased()
+        try sql(store.codexDatabase, "INSERT INTO threads VALUES ('\(id)', '/tmp/fine', 'Codex', NULL, 200, 0, 'cli')")
+        try sql(store.openCodeDatabase, "INSERT INTO session VALUES ('ses_MixedCase', '/tmp/fine', 'OpenCode', 300000, NULL, NULL)")
+        _ = try writeTranscript([#"{"type":"ai-title","aiTitle":"Claude"}"#], modifiedAt: Date(timeIntervalSince1970: 100))
+        let reader = ControlConversationList(directory: directory, workingDirectory: "/tmp/fine", cacheURL: nil) { store }
+        let all = QuickConversationScanner.scan(directory: directory, sessionStore: store, workingDirectory: "/tmp/fine")
+        XCTAssertEqual(all.count, 3)
+        let choices: [QuickHarness?] = [nil, .claude, .codex, .opencode, .agy, .freehand]
+        let ready = expectation(description: "one reply per request")
+        ready.expectedFulfillmentCount = choices.count * 3
+        for harness in choices {
+            for limit in [0, 1, 200] {
+                let expected = all.filter { harness == nil || $0.harness == harness }.prefix(limit).map(\.listID)
+                reader.load(harness: harness, limit: limit) { rows in
+                    XCTAssertEqual(rows.map(\.listID), expected)
+                    ready.fulfill()
+                }
+            }
+        }
+        wait(for: [ready], timeout: 10)
+    }
+
     func testRecentListMergesHarnessesByTimeAndKeepsEqualTitlesDistinct() throws {
         let store = try makeNativeStore()
         let codexID = UUID().uuidString.lowercased()
@@ -121,7 +169,7 @@ final class QuickConversationScannerTests: XCTestCase {
         let store = try makeNativeStore()
         try sql(store.codexDatabase, """
             ALTER TABLE threads ADD COLUMN recency_at INTEGER NOT NULL DEFAULT 0;
-            INSERT INTO threads VALUES ('\(UUID().uuidString)', '/tmp/fine', 'Resumed', '', 1900000000, 0, 'cli', 1800000000);
+            INSERT INTO threads VALUES ('\(UUID().uuidString)', '/tmp/fine', 'Resumed', '', 1900000000, 0, 'vscode', 1800000000);
             INSERT INTO threads VALUES ('\(UUID().uuidString)', '/tmp/fine', 'Never active', '', 1600000000, 0, 'cli', 0);
             """)
         let result = QuickConversationScanner.scan(directory: directory, sessionStore: store, workingDirectory: "/tmp/fine")
@@ -134,7 +182,7 @@ final class QuickConversationScannerTests: XCTestCase {
 
     func testRecentListExcludesOtherProjectsArchivedSubagentsAndMalformedIDs() throws {
         let store = try makeNativeStore()
-        for (cwd, archived, source) in [("/tmp/other", 0, "cli"), ("/tmp/fine", 1, "cli"), ("/tmp/fine", 0, "subagent")] {
+        for (cwd, archived, source) in [("/tmp/other", 0, "cli"), ("/tmp/fine", 1, "vscode"), ("/tmp/fine", 0, "exec"), ("/tmp/fine", 0, "subagent")] {
             try sql(store.codexDatabase, "INSERT INTO threads VALUES ('\(UUID().uuidString)', '\(cwd)', 'Title', '', 200, \(archived), '\(source)')")
         }
         try sql(store.codexDatabase, "INSERT INTO threads VALUES ('not-a-session', '/tmp/fine', 'Invalid', '', 200, 0, 'cli')")
@@ -180,6 +228,76 @@ final class QuickConversationScannerTests: XCTestCase {
         let rows = store.recentConversations(workingDirectory: "/tmp/fine", limit: 2)
         XCTAssertEqual(rows.filter { $0.harness == .codex }.map(\.title), ["Saved 3", "Saved 2"])
         XCTAssertEqual(rows.filter { $0.harness == .opencode }.map(\.title), ["Saved 3", "Saved 2"])
+    }
+
+    func testFreehandListReusesOnlyCurrentTitlesAndAlwaysChecksTheJournal() throws {
+        let id = "20261229-010203-abcdef"
+        let folder = directory.appendingPathComponent(id)
+        let meta = folder.appendingPathComponent("session.json")
+        let log = folder.appendingPathComponent("log/journal.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        let second = first.addingTimeInterval(60)
+        func publish(_ title: String, cwd: String = "/a", interactive: Bool = true, atomic: Bool = true) throws {
+            let value: [String: Any] = ["id": id, "cwd": cwd, "interactive": interactive, "title": title]
+            try JSONSerialization.data(withJSONObject: value).write(to: meta, options: atomic ? .atomic : [])
+            try FileManager.default.setAttributes([.modificationDate: first], ofItemAtPath: meta.path)
+        }
+        func page(_ cwd: String = "/a") -> [QuickConversation] {
+            Freehand.recent(in: directory, cwd: cwd, limit: 1)
+        }
+        try publish("first")
+        XCTAssertTrue(page().isEmpty)
+        try Data().write(to: log)
+        try FileManager.default.setAttributes([.modificationDate: first], ofItemAtPath: log.path)
+        XCTAssertEqual(page().first?.title, "first")
+        XCTAssertEqual(page().first?.modifiedAt, first)
+        try FileManager.default.setAttributes([.modificationDate: second], ofItemAtPath: log.path)
+        XCTAssertEqual(page().first?.modifiedAt, second)
+        try publish("fresh")  // same size and mtime, different file
+        XCTAssertEqual(page().first?.title, "fresh")
+        try publish("again", atomic: false)
+        XCTAssertEqual(page().first?.title, "again")
+        try publish("again", cwd: "/b")
+        XCTAssertTrue(page().isEmpty)
+        XCTAssertEqual(page("/b").first?.title, "again")
+        try publish("again", interactive: false)
+        XCTAssertTrue(page().isEmpty)
+        try publish("first")
+        // Compare both paths using the same directory URL. Enumeration may expand /var to /private/var.
+        let dirs = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let listedFolder = try XCTUnwrap(dirs.first { $0.lastPathComponent == id })
+        XCTAssertEqual(page(), [try XCTUnwrap(Freehand.conversation(listedFolder, cwd: "/a"))])
+        try Data("{".utf8).write(to: meta)
+        XCTAssertTrue(page().isEmpty)
+        try publish("fixed")
+        XCTAssertEqual(page().first?.title, "fixed")
+        try FileManager.default.removeItem(at: log)
+        XCTAssertTrue(page().isEmpty)
+        try FileManager.default.removeItem(at: meta)
+        try Data().write(to: log)
+        XCTAssertTrue(page().isEmpty)
+    }
+
+    func testCodexPagePreservesFilteringThroughSchemaFallback() throws {
+        let store = try makeNativeStore()
+        let ids = (0..<5).map { _ in UUID().uuidString.lowercased() }
+        for i in 0..<5 {
+            let title = i == 3 ? "" : "title \(i)"
+            try sql(store.codexDatabase, "INSERT INTO threads VALUES ('\(ids[i])', '/a', '\(title)', '', \(i), 0, 'vscode')")
+        }
+        let hidden: Set<String> = ["codex:" + ids[4].uppercased()]
+        func page(_ limit: Int, match: String? = nil) -> [String] {
+            store.recentConversations(workingDirectory: "/a", limit: limit, matchingID: match,
+                                      hidden: hidden, harness: .codex).map(\.id)
+        }
+        XCTAssertEqual(page(2), [ids[2], ids[1]])
+        XCTAssertEqual(page(1, match: ids[0].uppercased()), [ids[0]])
+        XCTAssertTrue(page(1, match: ids[4]).isEmpty)
+        XCTAssertTrue(page(0).isEmpty)
+        try sql(store.codexDatabase, "ALTER TABLE threads ADD COLUMN recency_at INTEGER")
+        try sql(store.codexDatabase, "UPDATE threads SET recency_at = 10 WHERE id = '\(ids[0])'")
+        XCTAssertEqual(page(2), [ids[0], ids[2]])
     }
 
     private func makeNativeStore() throws -> HarnessSessionStore {

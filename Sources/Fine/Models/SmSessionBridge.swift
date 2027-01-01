@@ -78,9 +78,11 @@ enum SmSessionBridge {
         workingDirectory: String,
         path: String,
         usesWrapper: Bool = QuickSessionPolicy.usesCcvWrapper,
-        agyTUI: Bool = hasAgyTUI
+        agyTUI: Bool = hasAgyTUI,
+        switchFreehandAccount: Bool = false,
+        pinnedCodex: [String: String]? = nil
     ) -> Spawn? {
-        var env = QuickSessionPolicy.environment(for: launch, configuration: configuration)
+        var env = QuickSessionPolicy.environment(for: launch, configuration: configuration, pinnedCodex: pinnedCodex)
             .merging(tabEnvironment(tabID: tabID, path: path)) { $1 }
         env["CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"] = "1"
         let model = !configuration.isDefaultModel
@@ -100,6 +102,7 @@ enum SmSessionBridge {
             if case .initialPrompt(let prompt) = launch { args += ["--", prompt] }
             return Spawn(name: name, kind: "claude", cwd: workingDirectory, env: env, args: args)
         case .codex:
+            if configuration.account != nil && env["CODEX_HOME"] == nil { return nil }
             var args: [String]
             switch launch {
             case .resume(let id): args = ["-ry", id]
@@ -112,7 +115,7 @@ enum SmSessionBridge {
             return Spawn(name: name, kind: "codex", cwd: workingDirectory, env: env, args: args)
         case .freehand:
             return Spawn(name: name, kind: "freehand", cwd: workingDirectory, env: env,
-                         args: Freehand.arguments(launch, configuration))
+                         args: Freehand.arguments(launch, configuration, switchAccount: switchFreehandAccount))
         case .agy where agyTUI:
             // 인자는 `peer run agy`의 것뿐이다. 권한 건너뛰기는 Fine이 순정 agy에 주던 그대로 적는다(sm도 기본으로
             // 붙이지만 탭이 무엇으로 뜨는지 여기서 읽히게). "마지막 대화"는 resolvingLatest가 이미 대화 ID로 바꿔 두고,
@@ -440,7 +443,7 @@ enum SmSessionBridge {
                 self.process = nil
                 self.input = nil
                 guard !self.subscribers.isEmpty else { self.lock.unlock(); return }
-                if !heard && status != 0 && Date().timeIntervalSince(started) < 5 {
+                if !heard && status == 2 && Date().timeIntervalSince(started) < 10 {
                     self.unsupported = true
                     let all = self.subscribers.values.flatMap(\.values)
                     self.subscribers.removeAll()
@@ -588,21 +591,25 @@ enum SmSessionBridge {
         var status: String
         var kind: String?
         var session: String?
+        var activeSession: String? = nil
     }
 
     /// Ask sm about this tab's session. Older session layers only support listing the full inventory.
     static func row(named name: String) -> Row? {
         guard let executable else { return nil }
         let environment = ProcessInfo.processInfo.environment
-        guard var result = try? invoke(executable, ["ls", "--json", "--name", name],
+        let parts = name.split(separator: "@", maxSplits: 1).map(String.init)
+        guard let session = parts.first else { return nil }
+        let list = ["ls", "--json"] + (parts.count == 2 ? ["--host", parts[1]] : [])
+        guard var result = try? invoke(executable, list + ["--name", session],
                                        environment: environment, timeout: 10) else { return nil }
         if result.status == 2, result.error.contains("unrecognized arguments: --name") {
-            guard let legacy = try? invoke(executable, ["ls", "--json"], environment: environment,
+            guard let legacy = try? invoke(executable, list, environment: environment,
                                            timeout: 10) else { return nil }
             result = legacy
         }
         guard result.status == 0 else { return nil }
-        return parseRows(result.output).first { $0.name == name }
+        return parseRows(result.output).first { $0.name == session }
     }
 
     static func parseRows(_ output: String) -> [Row] {
@@ -612,15 +619,46 @@ enum SmSessionBridge {
         return list.compactMap { row in
             guard let name = row["name"] as? String else { return nil }
             let session = (row["session"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            return Row(name: name, status: row["status"] as? String ?? "", kind: row["kind"] as? String, session: session)
+            let active = row["active_session"] as? String
+            let verified = row["status"] as? String == "running" && row["kind"] as? String == "claude"
+                && active == session && active.flatMap(UUID.init(uuidString:)) != nil
+            return Row(name: name, status: row["status"] as? String ?? "", kind: row["kind"] as? String, session: session,
+                       activeSession: verified ? active : nil)
         }
     }
 
-    /// 그 세션을 sm 화면 앞으로(어느 패널에도 없으면 sm이 새 탭에 붙인다). 기다리지 않는다.
-    static func reveal(_ name: String) {
-        guard let cli = smCLI else { return }
+    static func confirmsPane(_ output: String, for target: String, localHost: String) -> Bool {
+        struct Receipt: Decodable {
+            let name, host, workspace, tab, pane: String
+        }
+        let parts = target.split(separator: "@", maxSplits: 1).map(String.init)
+        guard let name = parts.first,
+              let receipt = try? JSONDecoder().decode(Receipt.self, from: Data(output.utf8)) else { return false }
+        return receipt.name.caseInsensitiveCompare(name) == .orderedSame
+            && receipt.host == (parts.count == 2 ? parts[1] : localHost)
+            && ![receipt.workspace, receipt.tab, receipt.pane].contains(where: \.isEmpty)
+    }
+
+    /// A successful CLI exit can also mean a workspace or a Fine tab was selected.
+    /// Only an actual pane receipt authorizes detaching the source.
+    static func reveal(_ name: String, completion: @escaping (String?) -> Void) {
+        guard let cli = smCLI else { completion("sm CLI를 찾지 못했습니다"); return }
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = try? invoke(cli, ["reveal", name], environment: ProcessInfo.processInfo.environment, timeout: 20)
+            let local = (try? String(contentsOf: FinePaths.home.appendingPathComponent(".smux/hostname"), encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let host = local.flatMap { $0.isEmpty ? nil : $0 } ?? ProcessInfo.processInfo.hostName.split(separator: ".").first.map(String.init) ?? "mac"
+            let target = name.contains("@") ? name : name + "@" + host
+            let failure: String?
+            do {
+                let result = try invoke(cli, ["reveal", target, "--sm-only", "--json"],
+                                        environment: ProcessInfo.processInfo.environment, timeout: 20)
+                if result.status != 0 {
+                    failure = result.error.isEmpty ? "sm reveal 실패 (\(result.status))" : result.error
+                } else if !confirmsPane(result.output, for: name, localHost: host) {
+                    failure = "sm에서 \(target) 패널을 확인하지 못했습니다"
+                } else { failure = nil }
+            } catch { failure = String(describing: error) }
+            DispatchQueue.main.async { completion(failure) }
         }
     }
 
