@@ -1,57 +1,29 @@
-<div align="center">
-
-<img src="Assets/fine-1024.png" width="96" alt="">
-
 # Fine
-
-**使っているコーディングエージェントを、ひとつのウィンドウにまとめる Mac アプリ。**
 
 [English](README.md) · [한국어](README.ko.md) · 日本語 · [中文](README.zh.md)
 
-<a href="https://github.com/oesoll/Fine/raw/refs/heads/main/Assets/fine-demo.mp4">
-  <img src="Assets/fine-demo.gif" width="720" alt="">
-</a>
+Mac のサイドバーで、Claude Code の変更と Codex のレビューを切り替えられます。お使いの CLI のアカウントと会話履歴をそのまま利用します。
 
-<sub>クリックでデモを再生</sub>
-
-</div>
-
----
-
-## できること
-
-Claude Code、Codex、OpenCode、omp はそれぞれ自分のターミナルで動きます。Fine は
-それらをひとつのウィンドウにまとめ、離れてもまた戻ってこられる会話として扱います。
-
-包み直したり作り直したりはしていません。どの会話もターミナルで動いていたエージェント
-そのままで、積み上げた履歴もそのままです。
-
-## つくった理由
-
-エージェントが四つあればターミナルも四つ。そして、どの会話が何だったかを覚えている
-場所はどこにもありません。Fine がそれを持ちます。何をしていたか、どのエージェント
-だったか、どこまで進んだか。そして止まったところから開き直します。
-
-始めるときにエージェントとモデルを自分で選んでも、質問の難しさを見て Fine に
-選ばせても構いません。
+![左の会話一覧から選んだ変更内容が右側に表示されます。](media/sidebar.png)
 
 ## インストール
+
+Apple シリコン搭載の Mac と macOS 26 以降が必要です。[seol](https://github.com/oesoll/seol#install) にはアプリと CLI が含まれます。単体で使う場合は Xcode と macOS 26 SDK でビルドします。
 
 ```sh
 git clone https://github.com/oesoll/Fine.git
 cd Fine
 ./scripts/package-app.sh release
 ditto .build/Fine.app /Applications/Fine.app
+mkdir -p ~/.local/bin
+install -m 755 .build/release/fine-cli ~/.local/bin/fine
 ```
 
-Apple シリコンの Mac(macOS 26 以降)で動きます。最初のビルドでターミナルエンジン(約 35 MB)をダウンロードします。
+`~/.local/bin` を `PATH` に追加し、各 CLI にログインしてください。Claude Code と `agy` は承認を省略し、Codex は承認とサンドボックスを無効にして起動します。自分で設定する場合は `fine shell` から起動してください。
 
-使いたいエージェントがあれば十分です。入っているものは Fine が見つけます。
+seol が管理するセッションはアプリ終了後も動作しますが、**Fine でタブを閉じるとセッションも終了します。** [SpaceManager](https://github.com/oesoll/SpaceManager) でエージェントのペインを閉じた場合とは異なります。単体版ではアプリの終了時にプロセスも終了します。
 
-## 設定
-
-設定画面もサインインもありません。アカウントは各エージェントが持っているからです。
-かわりにコマンドラインがあります。
+## CLI
 
 ```sh
 fine doctor            # 何が整い、何が足りないか、そして埋める方法
@@ -60,7 +32,8 @@ fine tabs              # いま何が開いているか
 fine find zebブラウザを作った会話   # 最近の会話からHaikuが選んで開き直します（ホームで⌘F）
 ```
 
-人が読んでもよく、コーディングエージェントがそのまま実行してもよいように
-書いてあります。手順は [`skills/fine-setup`](skills/fine-setup/SKILL.md) に。
+ホームの ⌘F と `fine find` は検索語と最近の会話の一部を Claude Code 経由で Haiku に送信します。サイドバーで直接選ぶこともできます。
 
-<div align="center"><sub>MIT</sub></div>
+[Fine CLI](skills/fine-setup/SKILL.md) · [GhosttyTerminal](https://github.com/oesoll/GhosttyTerminal) · [ascii.rest](https://github.com/bas3line/ascii) (bas3line) · [Lobe Icons](https://github.com/lobehub/lobe-icons)
+
+[MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
